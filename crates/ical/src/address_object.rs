@@ -16,7 +16,7 @@ use chrono::{NaiveDate, Utc};
 use hex::ToHex;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub struct AddressObject {
@@ -140,7 +140,7 @@ impl AddressObject {
                     .into(),
                 ],
                 inner: Some(caldata::CalendarInnerDataBuilder::Event(vec![event])),
-                vtimezones: BTreeMap::default(),
+                vtimezones: Vec::new(),
             }
             .build(&ParserOptions::default(), None)?
             .into(),
