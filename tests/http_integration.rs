@@ -98,6 +98,8 @@ async fn test_initial_setup() {
                 nextcloud_login: Default::default(),
                 caldav: Default::default(),
                 maintenance: Default::default(),
+                atrium: None,
+                storage: None,
             },
         )
         .await
@@ -128,6 +130,8 @@ async fn test_initial_setup() {
                 nextcloud_login: Default::default(),
                 caldav: Default::default(),
                 maintenance: Default::default(),
+                atrium: None,
+                storage: None,
             },
         )
         .await
@@ -235,6 +239,8 @@ async fn test_principal_impersonation() {
             nextcloud_login: Default::default(),
             caldav: Default::default(),
             maintenance: Default::default(),
+            atrium: None,
+            storage: None,
         };
 
         // Create principal

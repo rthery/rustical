@@ -43,6 +43,8 @@ rustical_frontend = { path = "./crates/frontend/" }
 rustical_xml = { path = "./crates/xml/" }
 rustical_oidc = { path = "./crates/oidc/" }
 rustical_ical = { path = "./crates/ical/" }
+rustical_penates = { path = "./crates/penates/" }
+penates-core = { git = "ssh://git@github.com/rthery/penates.git", rev = "afb766bb91ba9fe4090fbf86cb2d59500d8fe1db" }
 
 base64ct = "1.8"
 pbkdf2 = { version = "0.13", features = ["phc"] }
@@ -196,3 +198,5 @@ headers.workspace = true
 http.workspace = true
 futures-util.workspace = true
 provided-listeners = { version = "=0.3.2", features = ["tokio"] }
+rustical_penates.workspace = true
+penates-core.workspace = true

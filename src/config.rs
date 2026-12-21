@@ -1,11 +1,12 @@
 use core::num::NonZeroU32;
-use std::{path::PathBuf, str::FromStr};
+use std::{net::IpAddr, path::PathBuf, str::FromStr};
 
 use anyhow::anyhow;
 use reqwest::Url;
 use rustical_caldav::CalDavConfig;
 use rustical_frontend::FrontendConfig;
 use rustical_oidc::OidcConfig;
+use rustical_penates::{AtriumConfig, StorageConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -17,6 +18,12 @@ pub struct HttpConfig {
     pub port: Option<u16>,
     pub session_cookie_samesite_strict: bool,
     pub payload_limit_mb: usize,
+    /// Origin the browser sees, for the Atrium sign-in (`[atrium]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_origin: Option<String>,
+    /// Reverse proxy whose `X-Forwarded-For` is trusted, for the Atrium sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_proxy: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +184,8 @@ impl Default for HttpConfig {
             port: None,
             session_cookie_samesite_strict: false,
             payload_limit_mb: 4,
+            public_origin: None,
+            trusted_proxy: None,
         }
     }
 }
@@ -268,4 +277,9 @@ pub struct Config {
     pub caldav: CalDavConfig,
     #[serde(default)]
     pub maintenance: MaintenanceConfig,
+    /// Penates mode: Atrium sign-in on the frontend.
+    #[serde(default, skip_serializing)]
+    pub atrium: Option<AtriumConfig>,
+    #[serde(default, skip_serializing)]
+    pub storage: Option<StorageConfig>,
 }

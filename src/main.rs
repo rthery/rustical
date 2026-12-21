@@ -5,7 +5,7 @@ use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use rustical::config::Config;
 use rustical::{Args, Command};
-use rustical::{cmd_gen_config, cmd_health, cmd_principals, cmd_serve};
+use rustical::{cmd_gen_config, cmd_health, cmd_principals, cmd_serve, cmd_snapshot};
 use tracing::warn;
 
 fn env_provider() -> Env {
@@ -37,6 +37,10 @@ async fn main() -> Result<()> {
         Command::Health(health_args) => {
             let config: Config = parse_config()?;
             cmd_health(config.http, health_args).await
+        }
+        Command::Snapshot(snapshot_args) => {
+            let config: Config = parse_config()?;
+            cmd_snapshot(&snapshot_args, &config)
         }
         Command::Serve => {
             let config: Config = parse_config()?;

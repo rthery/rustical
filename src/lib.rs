@@ -34,7 +34,12 @@ mod setup_tracing;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
-    #[arg(short, long, env, default_value = "/etc/rustical/config.toml")]
+    #[arg(
+        short,
+        long,
+        env,
+        default_value = "/usr/local/etc/penates/diarium.toml"
+    )]
     pub config_file: String,
     #[arg(long, env, help = "Do no run database migrations (only for sql store)")]
     pub no_migrations: bool,
@@ -53,6 +58,21 @@ pub enum Command {
     )]
     Health(HealthArgs),
     Principals(PrincipalsArgs),
+    #[command(about = "Copy the database into <dir>, or to stdout with - (safe while running)")]
+    Snapshot(SnapshotArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct SnapshotArgs {
+    pub dir: String,
+}
+
+#[allow(clippy::missing_errors_doc)]
+pub fn cmd_snapshot(args: &SnapshotArgs, config: &Config) -> Result<()> {
+    let DataStoreConfig::Sqlite(SqliteDataStoreConfig { db_url, .. }) = &config.data_store;
+    let path = rustical_penates::sqlite_path(db_url)
+        .ok_or_else(|| anyhow!("data_store.sqlite.db_url is not a file"))?;
+    Ok(penates_core::db::snapshot_command(path, &args.dir)?)
 }
 
 #[allow(clippy::missing_errors_doc)]
@@ -111,7 +131,11 @@ pub async fn get_data_stores(
     })
 }
 
-#[allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
+#[allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::too_many_lines
+)]
 pub async fn cmd_serve(
     args: Args,
     config: Config,
@@ -124,6 +148,7 @@ pub async fn cmd_serve(
 
     let (addr_store, cal_store, dav_push_store, principal_store, update_recv) =
         get_data_stores(!args.no_migrations, &config.data_store).await?;
+    let penates = start_penates(&config, principal_store.clone()).await?;
 
     if config.dav_push.enabled {
         let vapid_key = dav_push_store.get_vapid_keypair().await?;
@@ -142,12 +167,17 @@ pub async fn cmd_serve(
         ));
     }
 
+    let mut frontend_config = config.frontend.clone();
+    if penates.is_some() {
+        frontend_config.allow_password_login = false;
+    }
+
     let app = make_app(
         addr_store.clone(),
         cal_store.clone(),
         dav_push_store.clone(),
         principal_store.clone(),
-        config.frontend.clone(),
+        frontend_config,
         config.oidc.clone(),
         config.caldav,
         &config.nextcloud_login,
@@ -155,6 +185,10 @@ pub async fn cmd_serve(
         config.http.session_cookie_samesite_strict,
         config.http.payload_limit_mb,
     );
+    let app = match &penates {
+        Some((penates, _)) => penates.wrap(app, config.http.trusted_proxy)?,
+        None => app,
+    };
     let app = ServiceExt::<Request>::into_make_service(
         NormalizePathLayer::trim_trailing_slash().layer(app),
     );
@@ -221,8 +255,48 @@ pub async fn cmd_serve(
     };
 
     serve_task.await?;
+    if let Some((penates, push)) = penates {
+        push.abort();
+        let _ = fs::remove_file(penates.sessions().push_socket_path());
+    }
 
     Ok(())
+}
+
+type PenatesHandle<AP> = (
+    Arc<rustical_penates::Penates<AP>>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// Penates mode (`[atrium]` set): opens the sessions next to the data and starts
+/// listening for Atrium's pushes.
+async fn start_penates<AP: AuthenticationProvider>(
+    config: &Config,
+    principal_store: Arc<AP>,
+) -> Result<Option<PenatesHandle<AP>>> {
+    let Some(atrium) = config.atrium.clone() else {
+        return Ok(None);
+    };
+    if config.oidc.is_some() {
+        return Err(anyhow!("[atrium] replaces [oidc], remove [oidc]"));
+    }
+    let DataStoreConfig::Sqlite(SqliteDataStoreConfig { db_url, .. }) = &config.data_store;
+    let path = rustical_penates::penates_db_path(db_url, config.storage.as_ref())
+        .map_err(|e| anyhow!(e))?;
+    let public_origin = config
+        .http
+        .public_origin
+        .as_deref()
+        .ok_or_else(|| anyhow!("[atrium] needs http.public_origin"))?;
+    let db = rustical_penates::open_db(&path)?;
+    let penates = Arc::new(rustical_penates::Penates::new(
+        db,
+        atrium,
+        principal_store,
+        public_origin,
+    )?);
+    let push = penates.sessions().start().await?;
+    Ok(Some((penates, push)))
 }
 
 async fn shutdown_signal() -> () {

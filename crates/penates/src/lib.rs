@@ -1,0 +1,356 @@
+#![warn(clippy::all, clippy::pedantic, clippy::nursery)]
+#![allow(clippy::missing_errors_doc)]
+//! Penates glue for Diarium: Atrium sign-in on the web frontend, sessions and the `user`
+//! table, stored in the same SQLite file as `RustiCal`'s data.
+
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use axum::Router;
+use axum::extract::{Query, Request, State};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use http::header::{AUTHORIZATION, HeaderMap};
+use http::{HeaderValue, Method, StatusCode};
+use penates_core::auth::{Sessions, User, local_path, redirect};
+use penates_core::db::Db;
+use penates_core::http::{HttpConfig, harden_with, normalize_origin, same_origin};
+use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
+use serde::Deserialize;
+
+pub use penates_core::auth::AtriumConfig;
+
+pub const SERVICE: &str = "diarium";
+
+const USER_SCHEMA: &str = "
+CREATE TABLE user (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL
+);
+";
+
+/// Penates migrations, applied with `PRAGMA user_version` next to sqlx's own table.
+pub const MIGRATIONS: &[&str] = &[penates_core::auth::SCHEMA, USER_SCHEMA];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Folder holding the SQLite file.
+    pub hot: PathBuf,
+}
+
+/// Filesystem path of a `data_store.sqlite.db_url`, `None` for an in-memory database.
+#[must_use]
+pub fn sqlite_path(db_url: &str) -> Option<PathBuf> {
+    let path = db_url
+        .strip_prefix("sqlite://")
+        .or_else(|| db_url.strip_prefix("sqlite:"))
+        .unwrap_or(db_url);
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    (!path.is_empty() && !path.contains(":memory:")).then(|| PathBuf::from(path))
+}
+
+/// The SQLite file of a Penates install: `db_url`, which must sit directly in `storage.hot`.
+pub fn penates_db_path(db_url: &str, storage: Option<&StorageConfig>) -> Result<PathBuf, String> {
+    let storage = storage.ok_or("[atrium] needs [storage] hot")?;
+    let path = sqlite_path(db_url).ok_or("[atrium] needs a file for data_store.sqlite.db_url")?;
+    if path.parent() != Some(storage.hot.as_path()) {
+        return Err(format!(
+            "data_store.sqlite.db_url {} must be in storage.hot {}",
+            path.display(),
+            storage.hot.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Opens the shared SQLite file with Penates' migrations. Run after sqlx's.
+pub fn open_db(path: &Path) -> penates_core::Result<Db> {
+    Db::open(path, MIGRATIONS)
+}
+
+/// Diarium's Atrium sessions, the one place that sets their dependents.
+#[must_use]
+pub fn sessions(db: Db, atrium: AtriumConfig) -> Sessions {
+    Sessions::new(SERVICE, db, atrium)
+}
+
+/// Atrium sign-in around `RustiCal`'s router.
+pub struct Penates<AP: AuthenticationProvider> {
+    sessions: Arc<Sessions>,
+    db: Db,
+    auth_provider: Arc<AP>,
+    atrium_url: String,
+    public_origin: String,
+    origin: HeaderValue,
+    known_users: Mutex<Vec<i64>>,
+}
+
+impl<AP: AuthenticationProvider> std::fmt::Debug for Penates<AP> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Penates")
+            .field("public_origin", &self.public_origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<AP: AuthenticationProvider> Penates<AP> {
+    pub fn new(
+        db: Db,
+        atrium: AtriumConfig,
+        auth_provider: Arc<AP>,
+        public_origin: &str,
+    ) -> std::io::Result<Self> {
+        let public_origin = normalize_origin(public_origin)?;
+        let origin = HeaderValue::from_str(&public_origin).map_err(std::io::Error::other)?;
+        Ok(Self {
+            atrium_url: atrium.url.clone(),
+            sessions: Arc::new(sessions(db.clone(), atrium)),
+            db,
+            auth_provider,
+            public_origin,
+            origin,
+            known_users: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[must_use]
+    pub const fn sessions(&self) -> &Arc<Sessions> {
+        &self.sessions
+    }
+
+    /// `/auth/*` (with core's hardening) in front of `app`, whose frontend and DAV routes
+    /// see the Atrium user as their `Principal`.
+    pub fn wrap(
+        self: &Arc<Self>,
+        app: Router,
+        trusted_proxy: Option<IpAddr>,
+    ) -> std::io::Result<Router> {
+        let http = HttpConfig {
+            port: 0,
+            public_origin: self.public_origin.clone(),
+            trusted_proxy,
+        };
+        let auth = harden_with(self.sessions.router(), &http, &[&self.atrium_url])?;
+        Ok(Router::new()
+            .route("/frontend/login", get(login_page))
+            .route("/frontend/logout", post(logout::<AP>))
+            .with_state(Arc::clone(self))
+            .merge(auth)
+            .fallback_service(app)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(self),
+                authenticate::<AP>,
+            )))
+    }
+
+    /// The principal of an Atrium user, created on their first request.
+    async fn principal(&self, user: &User) -> Result<Principal, Response> {
+        let provider = &self.auth_provider;
+        let existing = provider.get_principal(&user.name).await.map_err(internal)?;
+        let principal = if let Some(p) = existing {
+            p
+        } else {
+            let new = Principal {
+                id: user.name.clone(),
+                displayname: Some(user.display_name.clone()),
+                principal_type: PrincipalType::Individual,
+                password: None,
+                memberships: Vec::new(),
+            };
+            match provider.insert_principal(new, false).await {
+                Ok(()) | Err(rustical_store::Error::AlreadyExists) => {}
+                Err(e) => return Err(internal(e)),
+            }
+            provider
+                .get_principal(&user.name)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("principal vanished"))?
+        };
+        if principal.principal_type != PrincipalType::Individual {
+            tracing::warn!(user = user.id, name = %user.name, "atrium user matches a non-individual principal");
+            return Err((StatusCode::FORBIDDEN, "account conflict").into_response());
+        }
+        self.record_user(user).await?;
+        Ok(principal)
+    }
+
+    async fn record_user(&self, user: &User) -> Result<(), Response> {
+        let known = |list: &Mutex<Vec<i64>>| {
+            list.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&user.id)
+        };
+        if known(&self.known_users) {
+            return Ok(());
+        }
+        let (id, name, display) = (user.id, user.name.clone(), user.display_name.clone());
+        self.db
+            .write(move |c| -> penates_core::Result<usize> {
+                Ok(c.prepare_cached(
+                    "INSERT INTO user (id, name, display_name) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+                         display_name = excluded.display_name
+                     WHERE (name, display_name) IS NOT (excluded.name, excluded.display_name)",
+                )?
+                .execute((id, name, display))?)
+            })
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, user = id, "cannot record the signed-in user");
+                (StatusCode::FORBIDDEN, "account conflict").into_response()
+            })?;
+        remember(&self.known_users, id);
+        Ok(())
+    }
+}
+
+fn remember(list: &Mutex<Vec<i64>>, id: i64) {
+    let mut list = list.lock().unwrap_or_else(PoisonError::into_inner);
+    if !list.contains(&id) {
+        list.push(id);
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "principal lookup failed");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// Pages a browser opens with the Atrium session: the frontend and the Nextcloud login form.
+fn is_browser_path(path: &str) -> bool {
+    path == "/frontend"
+        || path.starts_with("/frontend/")
+        || path.starts_with("/index.php/login/v2/flow/")
+}
+
+async fn authenticate<AP: AuthenticationProvider>(
+    State(p): State<Arc<Penates<AP>>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/auth/") || path == "/healthz" {
+        return next.run(req).await;
+    }
+    let browser = is_browser_path(path);
+    let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+    if browser {
+        if !safe && !same_origin(req.headers(), &p.origin) {
+            return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
+        }
+        req.headers_mut().remove(AUTHORIZATION);
+    }
+    let principal = match p.sessions.authenticate(req.headers()).await {
+        Ok(Some(user)) => match p.principal(&user).await {
+            Ok(principal) => Some(principal),
+            Err(res) => return res,
+        },
+        Ok(None) => None,
+        Err(penates_core::Error::AtriumUnavailable(e)) => {
+            tracing::warn!(error = %e, "atrium unavailable");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sign-in service unavailable",
+            )
+                .into_response();
+        }
+        Err(e) => return internal(e),
+    };
+    let signed_in = principal.is_some();
+    let next_path = if browser && !signed_in {
+        Some(if safe {
+            req.uri()
+                .path_and_query()
+                .map_or_else(|| "/frontend/user".to_owned(), |pq| pq.as_str().to_owned())
+        } else {
+            "/frontend/user".to_owned()
+        })
+    } else {
+        None
+    };
+    if let Some(principal) = principal {
+        req.extensions_mut().insert(principal);
+    }
+    let res = next.run(req).await;
+    match next_path {
+        Some(next) if res.status() == StatusCode::UNAUTHORIZED => login_redirect(&next),
+        _ => res,
+    }
+}
+
+fn login_redirect(next: &str) -> Response {
+    let next = local_path(next);
+    let mut location = String::with_capacity(20 + next.len() * 3);
+    location.push_str("/auth/login?next=");
+    for b in next.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            location.push(char::from(b));
+        } else {
+            let _ = write!(location, "%{b:02X}");
+        }
+    }
+    redirect(&location, &[])
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginQuery {
+    redirect_uri: Option<String>,
+}
+
+async fn login_page(Query(q): Query<LoginQuery>) -> Response {
+    login_redirect(q.redirect_uri.as_deref().unwrap_or("/frontend/user"))
+}
+
+/// Ends the session here and everywhere through Atrium.
+async fn logout<AP: AuthenticationProvider>(
+    State(p): State<Arc<Penates<AP>>>,
+    headers: HeaderMap,
+) -> Response {
+    match p.sessions.sign_out(&headers).await {
+        Ok(clear) => redirect(&format!("{}/signout", p.atrium_url), &[clear]),
+        Err(e) => internal(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_paths() {
+        assert_eq!(sqlite_path("/a/b.db"), Some(PathBuf::from("/a/b.db")));
+        assert_eq!(
+            sqlite_path("sqlite:///a/b.db?mode=rwc"),
+            Some(PathBuf::from("/a/b.db"))
+        );
+        assert_eq!(sqlite_path(":memory:"), None);
+        assert_eq!(sqlite_path("sqlite::memory:"), None);
+    }
+
+    #[test]
+    fn db_must_sit_in_hot() {
+        let storage = StorageConfig {
+            hot: PathBuf::from("/srv/diarium"),
+        };
+        assert!(penates_db_path("/srv/diarium/rustical.sqlite3", Some(&storage)).is_ok());
+        assert!(penates_db_path("/srv/other/rustical.sqlite3", Some(&storage)).is_err());
+        assert!(penates_db_path("/srv/diarium/rustical.sqlite3", None).is_err());
+    }
+
+    #[test]
+    fn login_redirect_encodes_next() {
+        let res = login_redirect("/frontend/user?a=b c");
+        assert_eq!(
+            res.headers()[http::header::LOCATION],
+            "/auth/login?next=/frontend/user%3Fa%3Db%20c"
+        );
+        let res = login_redirect("//evil.example");
+        assert_eq!(res.headers()[http::header::LOCATION], "/auth/login?next=/");
+    }
+}
