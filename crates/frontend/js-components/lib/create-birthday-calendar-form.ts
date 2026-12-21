@@ -1,8 +1,7 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
+import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { getTimezones } from "./timezones.ts";
+import { alertBox, colorField, field, frame, reason, reloadWith, textField } from "./penates.ts";
 
 @customElement("create-birthday-calendar-form")
 export class CreateBirthdayCalendarForm extends LitElement {
@@ -10,6 +9,10 @@ export class CreateBirthdayCalendarForm extends LitElement {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   principal: string = ''
   @property()
@@ -17,53 +20,38 @@ export class CreateBirthdayCalendarForm extends LitElement {
   @property()
   displayname: string = ''
   @property()
-  description: string = ''
-  @property()
-  color: string = ''
+  book: string = ''
 
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
-  @property()
-  timezones: Array<String> = []
+  description: string = ''
+  @state()
+  color: string = '#ff2d55'
+
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.color = '#ff2d55'
+    this.error = ''
+  }
 
   override render() {
-    return html`
-      <button @click=${() => this.dialog.value.showModal()}>Create birthday calendar</button>
-      <dialog ${ref(this.dialog)}>
-        <h3>Create calendar</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            Displayname
-            <input type="text" .value=${this.displayname} required @change=${e => this.displayname = e.target.value} />
-          </label>
-          <label>
-            Description
-            <input type="text" .value=${this.description} @change=${e => this.description = e.target.value} />
-          </label>
-          <label>
-            Color
-            <input type="color" .value=${this.color} @change=${e => this.color = e.target.value} />
-          </label>
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Create</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close(); this.form.value.reset() }} class="cancel">Cancel</button>
-          </div>
-      </form>
-      </dialog>
-        `
+    return frame({
+      id: this.dialogId, title: 'Make a birthday calendar', submit: 'Create calendar',
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        <p class="muted">Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.</p>
+        ${textField('Name', 'name', this.displayname)}
+        ${colorField(this.color, hex => this.color = hex)}`,
+    })
   }
 
   async submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!this.addr_id) {
-      alert("Empty id")
-      return
-    }
+    this.displayname = field(e.target as HTMLFormElement, 'name')
     if (!this.displayname) {
-      alert("Empty displayname")
+      this.error = 'Give it a name.'
       return
     }
-    
+
     // Short-term fix to ensure that calendars have a well-defined order
     // See https://github.com/lennart-k/rustical/issues/189
     // Would probably be nice in the future to have some drag-and-drop functionality for ordering or at least some fields
@@ -92,16 +80,15 @@ export class CreateBirthdayCalendarForm extends LitElement {
     })
 
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      return
     }
-    window.location.reload()
-    return null
+    reloadWith(`${this.displayname} created`)
   }
 }
 
 declare global {
   interface HTMLElementTagNameMap {
-    'create-calendar-form': CreateCalendarForm
+    'create-birthday-calendar-form': CreateBirthdayCalendarForm
   }
 }

@@ -1,6 +1,4 @@
-use crate::pages::DefaultLayoutData;
-use askama::Template;
-use askama_web::WebTemplate;
+use crate::penates::{Shell, calendars};
 use axum::{
     Extension,
     extract::Path,
@@ -9,35 +7,21 @@ use axum::{
 use axum_extra::TypedHeader;
 use headers::Referer;
 use http::StatusCode;
-use rustical_store::{Calendar, CalendarStore, auth::Principal};
+use rustical_store::{CalendarStore, auth::Principal};
 use std::sync::Arc;
-
-#[derive(Template, WebTemplate)]
-#[template(path = "pages/calendar.html")]
-struct CalendarPage {
-    calendar: Calendar,
-    user: Principal,
-}
-
-impl DefaultLayoutData for CalendarPage {
-    fn get_user(&self) -> Option<&Principal> {
-        Some(&self.user)
-    }
-}
 
 pub async fn route_calendar<C: CalendarStore>(
     Path((owner, cal_id)): Path<(String, String)>,
     Extension(store): Extension<Arc<C>>,
+    shell: Shell,
     user: Principal,
 ) -> Result<Response, rustical_store::Error> {
     if !user.is_principal(&owner) {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     }
-    Ok(CalendarPage {
-        calendar: store.get_calendar(&owner, &cal_id, true).await?,
-        user,
-    }
-    .into_response())
+    let calendar = store.get_calendar(&owner, &cal_id, true).await?;
+    let meta = store.calendar_metadata(&owner, &cal_id).await?;
+    Ok(calendars::one(&shell, &user, &meta, &calendar))
 }
 
 pub async fn route_calendar_restore<CS: CalendarStore>(

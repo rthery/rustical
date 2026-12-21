@@ -1,158 +1,87 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
-import { escapeXml, SVG_ICON_CALENDAR, SVG_ICON_INTERNET } from ".";
+import { customElement, property, state } from "lit/decorators.js";
+import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
+import { alertBox, colorField, field, frame, holdsField, icon, more, ownerField, reason, reloadWith, textField, timezoneField } from "./penates.ts";
 
 @customElement("create-calendar-form")
 export class CreateCalendarForm extends LitElement {
-  constructor() {
-    super()
-    this.resetForm()
-    this.fetchTimezones()
-  }
-
-  resetForm() {
-    this.form.value?.reset()
-    this.principal = this.user
-    this.cal_id = self.crypto.randomUUID()
-    this.displayname = ''
-    this.description = ''
-    this.timezone_id = ''
-    this.color = ''
-    this.isSubscription = false
-    this.subscriptionUrl = null
-    this.components = new Set(["VEVENT", "VTODO"])
-  }
-
-  async fetchTimezones() {
-    this.timezones = await getTimezones()
-  }
-
   protected override createRenderRoot() {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   user: string = ''
-  @property()
-  principal: string
-  @property()
-  cal_id: string
-  @property()
-  displayname: string
-  @property()
-  description: string
-  @property()
-  timezone_id: string
-  @property()
-  color: string
-  @property()
-  isSubscription: boolean
-  @property()
-  subscriptionUrl: string
-  @property()
-  components: Set<"VEVENT" | "VTODO" | "VJOURNAL">
 
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
-  @property()
+  principal: string
+  cal_id: string
+  displayname: string
+  description: string
+  timezone_id: string
+  subscriptionUrl: string | null
+  components: Set<string>
+  @state()
+  color: string = '#007aff'
+  @state()
+  isSubscription: boolean = false
+  @state()
   timezones: Array<String> = []
 
-  override render() {
-    return html`
-      <button class="primary" @click=${e => this.dialog.value.showModal()}>Create calendar</button>
-      <dialog ${ref(this.dialog)} @close=${e => this.resetForm()}>
-        <h3>Create calendar</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            principal (for group calendars)
-            <select required value=${this.user} @change=${e => this.principal = e.target.value}>
-              <option value=${this.user}>${this.user}</option>
-              ${window.rusticalUser.memberships.map(membership => html`
-                <option value=${membership}>${membership}</option>
-              `)}
-            </select>
-          </label>
-          <label>
-            id
-            <input type="text" required .value=${this.cal_id} @change=${e => this.cal_id = e.target.value} />
-          </label>
-          <label>
-            Displayname
-            <input type="text" required .value=${this.displayname} @change=${e => this.displayname = e.target.value} />
-          </label>
-          <label>
-            Timezone (optional)
-            <select .value=${this.timezone_id} @change=${e => this.timezone_id = e.target.value}>
-              <option value="">No timezone</option>
-              ${this.timezones.map(timezone => html`
-                <option value=${timezone} ?selected=${timezone === this.timezone_id}>${timezone}</option>
-              `)}
-            </select>
-          </label>
-          <label>
-            Description
-            <input type="text" .value=${this.description} @change=${e => this.description = e.target.value} />
-          </label>
-          <label>
-            Color
-            <input type="color" .value=${this.color} @change=${e => this.color = e.target.value} />
-          </label>
-          <label>Type</label>
-          <div class="tab-radio">
-            <label>
-              <input type="radio" name="type" .checked=${!this.isSubscription} @change=${e => this.isSubscription = false}></input>
-              ${SVG_ICON_CALENDAR}
-              Calendar
-            </label>
-            <label>
-              <input type="radio" name="type" .checked=${this.isSubscription} @change=${e => this.isSubscription = true}></input>
-              ${SVG_ICON_INTERNET}
-              webCal Subscription
-            </label>
-          </div>
-          ${this.isSubscription ? html`
-            <label>
-              Subscription URL
-              <input type="text" pattern="https://.*" .required=${this.isSubscription} .value=${this.subscriptionUrl} @change=${e => this.subscriptionUrl = e.target.value}  />
-            </label>
-          `: html``}
+  constructor() {
+    super()
+    getTimezones().then(timezones => this.timezones = timezones)
+  }
 
-          <label>Components</label>
-          <div>
-            ${["VEVENT", "VTODO", "VJOURNAL"].map(comp => html`
-              <label>
-                Support ${comp}
-                <input type="checkbox" .value=${comp} @change=${e => e.target.checked ? this.components.add(e.target.value) : this.components.delete(e.target.value)} .checked=${this.components.has(comp)} />
-              </label>
-            `)}
-          </div> 
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Create</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close();}} class="cancel">Cancel</button>
-          </div>
-      </form>
-      </dialog>
-        `
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.color = '#007aff'
+    this.isSubscription = false
+    this.error = ''
+  }
+
+  override render() {
+    const kind = (subscription: boolean, glyph: string, label: string) => html`<button type="button"
+      aria-pressed=${String(this.isSubscription === subscription)}
+      @click=${() => { this.isSubscription = subscription; this.error = '' }}>${icon(glyph)}${label}</button>`
+    return frame({
+      id: this.dialogId, title: 'New calendar', submit: this.isSubscription ? 'Subscribe' : 'Create calendar',
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        <div class="seg seg--2" role="group" aria-label="Type">${kind(false, 'calendar', 'Calendar')}${kind(true, 'globe', 'Subscription')}</div>
+        <div ?hidden=${!this.isSubscription}>${textField('Calendar address', 'url', '', 'A link to an .ics file. Your apps download the events from it.', 'https://')}</div>
+        ${textField('Name', 'name', '', undefined, this.isSubscription ? 'School holidays' : 'Sports club')}
+        ${ownerField(this.user)}
+        ${textField('Description (optional)', 'description')}
+        ${colorField(this.color, hex => this.color = hex)}
+        ${more(html`${holdsField(new Set(['VEVENT', 'VTODO']))}${timezoneField(this.timezones, '')}`)}`,
+    })
   }
 
   async submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!this.cal_id) {
-      alert("Empty id")
-      return
-    }
+    const form = e.target as HTMLFormElement
+    this.principal = field(form, 'owner')
+    this.cal_id = self.crypto.randomUUID()
+    this.displayname = field(form, 'name')
+    this.description = field(form, 'description')
+    this.timezone_id = field(form, 'tz')
+    this.subscriptionUrl = this.isSubscription ? field(form, 'url') : null
+    this.components = new Set(new FormData(form).getAll('comp') as string[])
     if (!this.displayname) {
-      alert("Empty displayname")
+      this.error = 'Give it a name.'
       return
     }
     if (!this.components.size) {
-      alert("No calendar components selected")
+      this.error = 'Choose at least one thing it can hold.'
       return
     }
-    if (this.isSubscription && !this.subscriptionUrl) {
-      alert("Invalid subscription url")
+    if (this.isSubscription && !/^https:\/\/./.test(this.subscriptionUrl)) {
+      this.error = 'The address must start with https://'
       return
     }
 
@@ -186,11 +115,10 @@ export class CreateCalendarForm extends LitElement {
     })
 
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      return
     }
-    window.location.reload()
-    return null
+    reloadWith(`${this.displayname} created`)
   }
 }
 

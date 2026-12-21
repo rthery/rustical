@@ -1,29 +1,23 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
+import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
+import { alertBox, colorField, field, frame, holdsField, reason, reloadWith, textField, timezoneField } from "./penates.ts";
 
 @customElement("edit-calendar-form")
 export class EditCalendarForm extends LitElement {
-  constructor() {
-    super()
-    this.fetchTimezones()
-  }
-
-  async fetchTimezones() {
-    this.timezones = await getTimezones()
-  }
-
   protected override createRenderRoot() {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   principal: string
   @property()
   cal_id: string
-
   @property()
   displayname: string = ''
   @property()
@@ -38,72 +32,55 @@ export class EditCalendarForm extends LitElement {
       toAttribute: (value, _type) => JSON.stringify(value)
     }
   })
-  components: Set<"VEVENT" | "VTODO" | "VJOURNAL"> = new Set()
-
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
-  @property()
+  components: Set<string> = new Set()
+  // Subscriptions and birthday calendars have no components or time zone to edit.
+  @property({ type: Boolean })
+  plain: boolean = false
+  @state()
+  picked: string | null = null
+  @state()
   timezones: Array<String> = []
 
+  constructor() {
+    super()
+    getTimezones().then(timezones => this.timezones = timezones)
+  }
+
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.picked = null
+    this.error = ''
+  }
+
   override render() {
-    return html`
-      <button @click=${() => this.dialog.value.showModal()}>Edit</button>
-      <dialog ${ref(this.dialog)}>
-        <h3>Edit calendar</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            Displayname
-            <input type="text" required .value=${this.displayname} @change=${e => this.displayname = e.target.value} />
-          </label>
-          <label>
-            Timezone (optional)
-            <select .value=${this.timezone_id} @change=${e => this.timezone_id = e.target.value}>
-              <option value="">No timezone</option>
-              ${this.timezones.map(timezone => html`
-                <option value=${timezone} ?selected=${timezone === this.timezone_id}>${timezone}</option>
-              `)}
-            </select>
-          </label>
-          <label>
-            Description
-            <input type="text" .value=${this.description} @change=${e => this.description = e.target.value} />
-          </label>
-          <label>
-            Color
-            <input type="color" .value=${this.color} @change=${e => this.color = e.target.value} />
-          </label>
-          <label>Components</label>
-          ${["VEVENT", "VTODO", "VJOURNAL"].map(comp => html`
-            <label>
-              Support ${comp}
-              <input type="checkbox" .value=${comp} ?checked=${this.components.has(comp)} @change=${e => e.target.checked ? this.components.add(e.target.value) : this.components.delete(e.target.value)} />
-            </label>
-          `)}
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Submit</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close(); this.form.value.reset() }} class="cancel">Cancel</button>
-          </div>
-      </form>
-      </dialog>
-        `
+    return frame({
+      id: this.dialogId, title: 'Edit calendar', submit: 'Save',
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        ${textField('Name', 'name', this.displayname)}
+        ${textField('Description (optional)', 'description', this.description)}
+        ${colorField(this.picked ?? this.color, hex => this.picked = hex)}
+        ${this.plain ? html`${holdsField(this.components)}${timezoneField(this.timezones, this.timezone_id)}` : ''}`,
+    })
   }
 
   async submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!this.principal) {
-      alert("Empty principal")
-      return
+    const form = e.target as HTMLFormElement
+    this.displayname = field(form, 'name')
+    this.description = field(form, 'description')
+    if (this.plain) {
+      this.timezone_id = field(form, 'tz')
+      this.components = new Set(new FormData(form).getAll('comp') as string[])
     }
-    if (!this.cal_id) {
-      alert("Empty id")
-      return
-    }
+    this.color = this.picked ?? this.color
     if (!this.displayname) {
-      alert("Empty displayname")
+      this.error = 'Give it a name.'
       return
     }
     if (!this.components.size) {
-      alert("No calendar components selected")
+      this.error = 'Choose at least one thing it can hold.'
       return
     }
     let response = await fetch(`/caldav/principal/${this.principal}/${this.cal_id}`, {
@@ -136,12 +113,10 @@ export class EditCalendarForm extends LitElement {
     })
 
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      return
     }
-
-    window.location.reload()
-    return null
+    reloadWith('Saved')
   }
 }
 
