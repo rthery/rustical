@@ -2845,7 +2845,7 @@ dependencies = [
 [[package]]
 name = "penates-core"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=afb766bb91ba9fe4090fbf86cb2d59500d8fe1db#afb766bb91ba9fe4090fbf86cb2d59500d8fe1db"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=9ebd2f8d451ce85cf4530a7f27381aa5d45ac890#9ebd2f8d451ce85cf4530a7f27381aa5d45ac890"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -3996,7 +3996,10 @@ dependencies = [
 name = "rustical_penates"
 version = "0.20.3"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "axum",
+ "chrono",
  "http",
  "penates-core",
  "rustical_store",

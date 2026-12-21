@@ -206,6 +206,9 @@ pub async fn cmd_principals(args: PrincipalsArgs, config: Config) -> anyhow::Res
         PrincipalsCommand::Membership(args) => {
             cmd_membership(principal_store.as_ref(), args).await?;
         }
+        PrincipalsCommand::AppToken(_) if config.atrium.is_some() => {
+            anyhow::bail!("with [atrium], app tokens are made and removed on the web page");
+        }
         PrincipalsCommand::AppToken(args) => {
             cmd_app_token(principal_store.as_ref(), args).await?;
         }

@@ -1,15 +1,19 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery)]
 #![allow(clippy::missing_errors_doc)]
 //! Penates glue for Diarium: Atrium sign-in on the web frontend, sessions and the `user`
-//! table, stored in the same SQLite file as `RustiCal`'s data.
+//! table, app tokens that follow the Atrium credential epoch, stored in the same SQLite
+//! file as `RustiCal`'s data.
 
+mod app_tokens;
+
+use std::cell::Cell;
 use std::fmt::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::extract::{Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,11 +21,15 @@ use http::header::{AUTHORIZATION, HeaderMap};
 use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
-use penates_core::http::{HttpConfig, harden_with, normalize_origin, same_origin};
+use penates_core::http::{HttpConfig, client_ip, harden_with, normalize_origin, same_origin};
+use penates_core::tokens::Limiter;
 use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
 use serde::Deserialize;
 
+pub use app_tokens::TokenAuth;
 pub use penates_core::auth::AtriumConfig;
+
+use app_tokens::{Outcome, REQUEST, RequestCtx};
 
 pub const SERVICE: &str = "diarium";
 
@@ -34,7 +42,11 @@ CREATE TABLE user (
 ";
 
 /// Penates migrations, applied with `PRAGMA user_version` next to sqlx's own table.
-pub const MIGRATIONS: &[&str] = &[penates_core::auth::SCHEMA, USER_SCHEMA];
+pub const MIGRATIONS: &[&str] = &[
+    penates_core::auth::SCHEMA,
+    USER_SCHEMA,
+    app_tokens::APP_TOKEN_SCHEMA,
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,10 +85,10 @@ pub fn open_db(path: &Path) -> penates_core::Result<Db> {
     Db::open(path, MIGRATIONS)
 }
 
-/// Diarium's Atrium sessions, the one place that sets their dependents.
+/// Diarium's Atrium sessions, the one place that sets their dependents (app tokens).
 #[must_use]
-pub fn sessions(db: Db, atrium: AtriumConfig) -> Sessions {
-    Sessions::new(SERVICE, db, atrium)
+pub fn sessions(db: Db, atrium: &AtriumConfig) -> Sessions {
+    penates_core::tokens::sessions(SERVICE, db, atrium)
 }
 
 /// Atrium sign-in around `RustiCal`'s router.
@@ -84,6 +96,8 @@ pub struct Penates<AP: AuthenticationProvider> {
     sessions: Arc<Sessions>,
     db: Db,
     auth_provider: Arc<AP>,
+    token_auth: Arc<TokenAuth<AP>>,
+    limiter: Limiter,
     atrium_url: String,
     public_origin: String,
     origin: HeaderValue,
@@ -107,11 +121,19 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     ) -> std::io::Result<Self> {
         let public_origin = normalize_origin(public_origin)?;
         let origin = HeaderValue::from_str(&public_origin).map_err(std::io::Error::other)?;
+        let sessions = Arc::new(sessions(db.clone(), &atrium));
+        let token_auth = Arc::new(TokenAuth::new(
+            Arc::clone(&auth_provider),
+            Arc::clone(&sessions),
+            db.clone(),
+        ));
         Ok(Self {
-            atrium_url: atrium.url.clone(),
-            sessions: Arc::new(sessions(db.clone(), atrium)),
+            atrium_url: atrium.url,
+            sessions,
             db,
             auth_provider,
+            token_auth,
+            limiter: Limiter::default(),
             public_origin,
             origin,
             known_users: Mutex::new(Vec::new()),
@@ -121,6 +143,12 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     #[must_use]
     pub const fn sessions(&self) -> &Arc<Sessions> {
         &self.sessions
+    }
+
+    /// The principal store to hand to `RustiCal`: app tokens are Penates device tokens.
+    #[must_use]
+    pub fn auth_provider(&self) -> Arc<TokenAuth<AP>> {
+        Arc::clone(&self.token_auth)
     }
 
     /// `/auth/*` (with core's hardening) in front of `app`, whose frontend and DAV routes
@@ -143,7 +171,10 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             .merge(auth)
             .fallback_service(app)
             .layer(middleware::from_fn_with_state(
-                Arc::clone(self),
+                Arc::new(Gate {
+                    penates: Arc::clone(self),
+                    trusted_proxy,
+                }),
                 authenticate::<AP>,
             )))
     }
@@ -229,11 +260,29 @@ fn is_browser_path(path: &str) -> bool {
         || path.starts_with("/index.php/login/v2/flow/")
 }
 
+struct Gate<AP: AuthenticationProvider> {
+    penates: Arc<Penates<AP>>,
+    trusted_proxy: Option<IpAddr>,
+}
+
+/// The client address. Without a TCP peer (Unix socket) only the local proxy can connect,
+/// so its `X-Forwarded-For` is trusted.
+fn request_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> IpAddr {
+    let local = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(
+            || client_ip(local, req.headers(), Some(local)),
+            |c| client_ip(c.0.ip(), req.headers(), trusted_proxy),
+        )
+}
+
 async fn authenticate<AP: AuthenticationProvider>(
-    State(p): State<Arc<Penates<AP>>>,
+    State(gate): State<Arc<Gate<AP>>>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    let p = &gate.penates;
     let path = req.uri().path();
     if path.starts_with("/auth/") || path == "/healthz" {
         return next.run(req).await;
@@ -263,6 +312,18 @@ async fn authenticate<AP: AuthenticationProvider>(
         Err(e) => return internal(e),
     };
     let signed_in = principal.is_some();
+    let session = if signed_in {
+        p.sessions.session_hash(req.headers())
+    } else {
+        None
+    };
+    let ip = req
+        .headers()
+        .contains_key(AUTHORIZATION)
+        .then(|| request_ip(&req, gate.trusted_proxy));
+    if ip.is_some_and(|ip| p.limiter.blocked(ip)) {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many failed sign-ins").into_response();
+    }
     let next_path = if browser && !signed_in {
         Some(if safe {
             req.uri()
@@ -277,7 +338,31 @@ async fn authenticate<AP: AuthenticationProvider>(
     if let Some(principal) = principal {
         req.extensions_mut().insert(principal);
     }
-    let res = next.run(req).await;
+    let ctx = RequestCtx {
+        session,
+        outcome: Cell::new(Outcome::None),
+    };
+    let (res, outcome) = REQUEST
+        .scope(ctx, async move {
+            let res = next.run(req).await;
+            (res, REQUEST.with(|r| r.outcome.get()))
+        })
+        .await;
+    match outcome {
+        Outcome::Invalid => {
+            if let Some(ip) = ip {
+                p.limiter.fail(ip);
+            }
+        }
+        Outcome::Unavailable if res.status() == StatusCode::UNAUTHORIZED => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sign-in service unavailable",
+            )
+                .into_response();
+        }
+        _ => {}
+    }
     match next_path {
         Some(next) if res.status() == StatusCode::UNAUTHORIZED => login_redirect(&next),
         _ => res,

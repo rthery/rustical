@@ -172,26 +172,31 @@ pub async fn cmd_serve(
         frontend_config.allow_password_login = false;
     }
 
-    let app = make_app(
-        addr_store.clone(),
-        cal_store.clone(),
-        dav_push_store.clone(),
-        principal_store.clone(),
-        frontend_config,
-        config.oidc.clone(),
-        config.caldav,
-        &config.nextcloud_login,
-        config.dav_push.enabled,
-        config.http.session_cookie_samesite_strict,
-        config.http.payload_limit_mb,
-    );
+    macro_rules! app_with {
+        ($auth_provider:expr) => {
+            make_app(
+                addr_store.clone(),
+                cal_store.clone(),
+                dav_push_store.clone(),
+                $auth_provider,
+                frontend_config,
+                config.oidc.clone(),
+                config.caldav,
+                &config.nextcloud_login,
+                config.dav_push.enabled,
+                config.http.session_cookie_samesite_strict,
+                config.http.payload_limit_mb,
+            )
+        };
+    }
     let app = match &penates {
-        Some((penates, _)) => penates.wrap(app, config.http.trusted_proxy)?,
-        None => app,
+        Some((penates, _)) => penates.wrap(
+            app_with!(penates.auth_provider()),
+            config.http.trusted_proxy,
+        )?,
+        None => app_with!(principal_store.clone()),
     };
-    let app = ServiceExt::<Request>::into_make_service(
-        NormalizePathLayer::trim_trailing_slash().layer(app),
-    );
+    let app = NormalizePathLayer::trim_trailing_slash().layer(app);
 
     let mut provided_listeners = ProvidedListeners::from_env()?;
     if let Some(trash_retention_days) = config.maintenance.trash_retention_days {
@@ -214,6 +219,9 @@ pub async fn cmd_serve(
                 if let Some(start_notifier) = start_notifier {
                     start_notifier.notify_waiters();
                 }
+                let app = ServiceExt::<Request>::into_make_service_with_connect_info::<
+                    std::net::SocketAddr,
+                >(app);
                 axum::serve(listener, app)
                     .with_graceful_shutdown(shutdown_signal())
                     .await
@@ -246,7 +254,7 @@ pub async fn cmd_serve(
                 if let Some(start_notifier) = start_notifier {
                     start_notifier.notify_waiters();
                 }
-                axum::serve(listener, app)
+                axum::serve(listener, ServiceExt::<Request>::into_make_service(app))
                     .with_graceful_shutdown(shutdown_signal())
                     .await
                     .unwrap();

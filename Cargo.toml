@@ -44,7 +44,7 @@ rustical_xml = { path = "./crates/xml/" }
 rustical_oidc = { path = "./crates/oidc/" }
 rustical_ical = { path = "./crates/ical/" }
 rustical_penates = { path = "./crates/penates/" }
-penates-core = { git = "ssh://git@github.com/rthery/penates.git", rev = "afb766bb91ba9fe4090fbf86cb2d59500d8fe1db" }
+penates-core = { git = "ssh://git@github.com/rthery/penates.git", rev = "9ebd2f8d451ce85cf4530a7f27381aa5d45ac890" }
 
 base64ct = "1.8"
 pbkdf2 = { version = "0.13", features = ["phc"] }

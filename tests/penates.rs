@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -7,7 +7,7 @@ use axum::response::Response;
 use http::{Method, StatusCode, header};
 use penates_core::auth::{
     AtriumConfig, AtriumRequest, Grant, Push, Reply, Role, User, UserState, bind_socket, call,
-    read_message, write_message,
+    read_message, socket_path, write_message,
 };
 use rustical::app::make_app;
 use rustical::config::{DataStoreConfig, NextcloudLoginConfig, SqliteDataStoreConfig};
@@ -30,29 +30,40 @@ fn romain() -> User {
     }
 }
 
-/// Answers exchanges and user states on `<dir>/atrium.sock` until aborted.
+fn member(revocation: i64, epoch: i64) -> UserState {
+    UserState {
+        revocation,
+        epoch,
+        disabled: false,
+        role: Role::Member,
+    }
+}
+
+/// Answers exchanges and user states on Atrium's socket in `dir` until aborted.
 fn fake_atrium(dir: &Path) -> tokio::task::JoinHandle<()> {
-    let listener = bind_socket(&dir.join("atrium.sock")).unwrap();
+    fake_atrium_with(dir, Arc::new(Mutex::new(member(1, 0))))
+}
+
+/// As [`fake_atrium`], answering with `state` as it is at each request.
+fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::JoinHandle<()> {
+    let listener = bind_socket(&socket_path(dir, "atrium")).unwrap();
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
+            let current = *state.lock().unwrap();
             match read_message::<AtriumRequest>(&mut stream).await.unwrap() {
                 AtriumRequest::Exchange { .. } => {
                     let grant = Grant {
                         user: romain(),
-                        revocation: 1,
+                        revocation: current.revocation,
                         mcp: None,
                     };
                     write_message(&mut stream, &Reply::Ok(grant)).await.unwrap();
                 }
                 AtriumRequest::UserState { .. } => {
-                    let state = UserState {
-                        revocation: 1,
-                        epoch: 0,
-                        disabled: false,
-                        role: Role::Member,
-                    };
-                    write_message(&mut stream, &Reply::Ok(state)).await.unwrap();
+                    write_message(&mut stream, &Reply::Ok(current))
+                        .await
+                        .unwrap();
                 }
                 _ => write_message(&mut stream, &Reply::<()>::Error("unsupported".into()))
                     .await
@@ -60,6 +71,12 @@ fn fake_atrium(dir: &Path) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+impl Ctx {
+    fn db(&self) -> penates_core::db::Db {
+        rustical_penates::open_db(&self.dir.path().join("rustical.sqlite3")).unwrap()
+    }
 }
 
 struct Ctx {
@@ -102,7 +119,7 @@ async fn setup() -> Ctx {
         addr_store,
         cal_store,
         dav_push_store,
-        principals.clone(),
+        penates.auth_provider(),
         FrontendConfig {
             enabled: true,
             allow_password_login: false,
@@ -302,29 +319,17 @@ async fn passwords_are_refused() {
         StatusCode::UNAUTHORIZED
     );
 
-    // An app token opens DAV but not the frontend.
+    // RustiCal's own app tokens are not Penates tokens.
     ctx.principals
         .add_app_token("alice", "phone".into(), "tok3n".into())
         .await
         .unwrap();
-    let token_auth = "Basic YWxpY2U6dG9rM24=";
-    let propfind = Request::builder()
-        .method(Method::from_bytes(b"PROPFIND").unwrap())
-        .uri("/caldav/principal/alice")
-        .header(header::AUTHORIZATION, token_auth)
-        .header("Depth", "0")
-        .body(Body::empty())
-        .unwrap();
     assert_eq!(
-        send(&ctx.app, propfind).await.status(),
-        StatusCode::MULTI_STATUS
+        send(&ctx.app, propfind_basic("alice", "tok3n"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
-    let basic = Request::get("/frontend/user/alice")
-        .header(header::HOST, "127.0.0.1:7105")
-        .header(header::AUTHORIZATION, token_auth)
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(send(&ctx.app, basic).await.status(), StatusCode::SEE_OTHER);
 
     // The Nextcloud login form goes through Atrium as well.
     let res = send(&ctx.app, get("/index.php/login/v2/flow/abc", None)).await;
@@ -374,7 +379,7 @@ async fn atrium_down_answers_503() {
     let cookie = sign_in(&ctx.app).await;
     atrium.abort();
     let _ = atrium.await;
-    std::fs::remove_file(ctx.dir.path().join("atrium.sock")).unwrap();
+    std::fs::remove_file(socket_path(ctx.dir.path(), "atrium")).unwrap();
 
     // A fresh session is checked with Atrium on its first use.
     let res = send(&ctx.app, get("/frontend/user", Some(&cookie))).await;
@@ -404,7 +409,8 @@ async fn one_file_holds_both_schemas_in_either_order() {
                 let mode = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
                 let tables = c.query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-                     AND name IN ('principals', 'calendars', 'session', 'user', '_sqlx_migrations')",
+                     AND name IN ('principals', 'calendars', 'session', 'user', 'app_token',
+                         '_sqlx_migrations')",
                     [],
                     |r| r.get(0),
                 )?;
@@ -414,7 +420,7 @@ async fn one_file_holds_both_schemas_in_either_order() {
             .await
             .unwrap();
         assert_eq!(mode, "wal");
-        assert_eq!(tables, 5);
+        assert_eq!(tables, 6);
         assert_eq!(
             version,
             i64::try_from(rustical_penates::MIGRATIONS.len()).unwrap()
@@ -422,4 +428,270 @@ async fn one_file_holds_both_schemas_in_either_order() {
         pool.close().await;
         pool2.close().await;
     }
+}
+
+fn propfind_basic(user: &str, password: &str) -> Request {
+    use headers::HeaderMapExt;
+    let mut req = Request::builder()
+        .method(Method::from_bytes(b"PROPFIND").unwrap())
+        .uri(format!("/caldav/principal/{user}"))
+        .header("Depth", "0")
+        .body(Body::empty())
+        .unwrap();
+    req.headers_mut()
+        .typed_insert(headers::Authorization::basic(user, password));
+    req
+}
+
+async fn body_text(res: Response) -> String {
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn post_form(uri: &str, cookie: Option<&str>, form: &str) -> Request {
+    let mut req = Request::post(uri)
+        .header(header::HOST, "127.0.0.1:7105")
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    req.body(Body::from(form.to_owned())).unwrap()
+}
+
+/// Creates an app token from the frontend, as printed to the user.
+async fn new_app_token(app: &axum::Router, cookie: &str, name: &str) -> String {
+    let res = send(
+        app,
+        post_form(
+            "/frontend/user/romain/app_token",
+            Some(cookie),
+            &format!("name={name}"),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    body_text(res).await
+}
+
+async fn push(ctx: &Ctx, push: &Push) {
+    let reply: Reply<()> = call(
+        &ctx.penates.sessions().push_socket_path(),
+        penates_core::effective_uid(),
+        push,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, Reply::Ok(()));
+}
+
+async fn dav_status(ctx: &Ctx, token: &str) -> StatusCode {
+    send(&ctx.app, propfind_basic("romain", token))
+        .await
+        .status()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_token_follows_the_credential_epoch() {
+    let ctx = setup().await;
+    let state = Arc::new(Mutex::new(member(1, 0)));
+    let atrium = fake_atrium_with(ctx.dir.path(), state.clone());
+    let cookie = sign_in(&ctx.app).await;
+    assert_eq!(
+        send(&ctx.app, get("/frontend/user", Some(&cookie)))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let token = new_app_token(&ctx.app, &cookie, "phone").await;
+    // Made from the session: counts as checked, no Atrium call on first use.
+    let checked = ctx
+        .db()
+        .read(|c| -> penates_core::Result<i64> {
+            Ok(c.query_row("SELECT checked_at FROM app_token", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert!(checked > 0);
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
+    let page = send(&ctx.app, get("/frontend/user/romain", Some(&cookie))).await;
+    assert!(body_text(page).await.contains("phone"));
+
+    // A token never opens the frontend.
+    let mut basic = get("/frontend/user/romain", None);
+    use headers::HeaderMapExt;
+    basic
+        .headers_mut()
+        .typed_insert(headers::Authorization::basic("romain", &token));
+    assert_eq!(send(&ctx.app, basic).await.status(), StatusCode::SEE_OTHER);
+
+    // Sign-out everywhere: sessions end, tokens stay.
+    *state.lock().unwrap() = member(2, 0);
+    push(
+        &ctx,
+        &Push::Revoke {
+            user_id: 7,
+            revocation: 2,
+            epoch: 0,
+        },
+    )
+    .await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
+
+    // Recovery bumps the epoch.
+    *state.lock().unwrap() = member(3, 1);
+    push(
+        &ctx,
+        &Push::Revoke {
+            user_id: 7,
+            revocation: 3,
+            epoch: 1,
+        },
+    )
+    .await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::UNAUTHORIZED);
+
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_push_revokes_app_tokens() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    send(&ctx.app, get("/frontend/user", Some(&cookie))).await;
+    let token = new_app_token(&ctx.app, &cookie, "phone").await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
+
+    push(&ctx, &Push::Remove { user_id: 7 }).await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::UNAUTHORIZED);
+    let reason = ctx
+        .db()
+        .read(|c| -> penates_core::Result<String> {
+            Ok(c.query_row("SELECT revoked_reason FROM app_token", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reason, "removed");
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn due_recheck_needs_atrium_and_the_same_epoch() {
+    let ctx = setup().await;
+    let state = Arc::new(Mutex::new(member(1, 0)));
+    let atrium = fake_atrium_with(ctx.dir.path(), state.clone());
+    let cookie = sign_in(&ctx.app).await;
+    send(&ctx.app, get("/frontend/user", Some(&cookie))).await;
+    let token = new_app_token(&ctx.app, &cookie, "phone").await;
+    let make_due = || async {
+        ctx.db()
+            .write(|c| -> penates_core::Result<usize> {
+                Ok(c.execute("UPDATE app_token SET checked_at = 0", [])?)
+            })
+            .await
+            .unwrap();
+    };
+
+    make_due().await;
+    atrium.abort();
+    let _ = atrium.await;
+    std::fs::remove_file(socket_path(ctx.dir.path(), "atrium")).unwrap();
+    assert_eq!(
+        dav_status(&ctx, &token).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Back up, same epoch: the token passes its check.
+    let atrium = fake_atrium_with(ctx.dir.path(), state.clone());
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
+
+    // An epoch bump seen only on refresh (missed push) revokes it.
+    *state.lock().unwrap() = member(1, 1);
+    make_due().await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::UNAUTHORIZED);
+    atrium.abort();
+    ctx.push.abort();
+}
+
+/// The value of `"key":"..."` in a flat JSON object.
+fn json_str(body: &str, key: &str) -> String {
+    let start = body.find(&format!("\"{key}\":\"")).unwrap() + key.len() + 4;
+    body[start..].split('"').next().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nextcloud_login_flow_makes_a_penates_token() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+
+    let start = Request::post("/index.php/login/v2")
+        .header(header::HOST, "127.0.0.1:7105")
+        .header(header::USER_AGENT, "DAVx5")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(&ctx.app, start).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_text(res).await;
+    let poll_token = json_str(&body, "token");
+    let flow = json_str(&body, "login")
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let page = format!("/index.php/login/v2/flow/{flow}");
+    assert_eq!(
+        send(&ctx.app, get(&page, Some(&cookie))).await.status(),
+        StatusCode::OK
+    );
+    let res = send(&ctx.app, post_form(&page, Some(&cookie), "app_name=DAVx5")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let poll = Request::post(format!("/index.php/login/v2/poll/{flow}"))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!("token={poll_token}")))
+        .unwrap();
+    let res = send(&ctx.app, poll).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_text(res).await;
+    assert_eq!(json_str(&body, "loginName"), "romain");
+    let password = json_str(&body, "appPassword");
+
+    // Inserted without a session: checked with Atrium on first use.
+    assert_eq!(dav_status(&ctx, &password).await, StatusCode::MULTI_STATUS);
+    let (name, checked) = ctx
+        .db()
+        .read(|c| -> penates_core::Result<(String, i64)> {
+            Ok(
+                c.query_row("SELECT name, checked_at FROM app_token", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(name, "DAVx5");
+    assert!(checked > 0);
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_token_checks_are_rate_limited() {
+    let ctx = setup().await;
+    for _ in 0..penates_core::tokens::MAX_FAILURES {
+        assert_eq!(dav_status(&ctx, "wrong").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        dav_status(&ctx, "wrong").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    ctx.push.abort();
 }
