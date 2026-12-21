@@ -10,6 +10,8 @@ publish = false
 
 [dependencies]
 penates-core.workspace = true
+penates-ui.workspace = true
+maud.workspace = true
 rustical_store.workspace = true
 axum.workspace = true
 http.workspace = true

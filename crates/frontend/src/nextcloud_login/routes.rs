@@ -2,12 +2,12 @@ use super::{
     NextcloudFlow, NextcloudFlows, NextcloudLoginPoll, NextcloudLoginResponse,
     NextcloudSuccessResponse,
 };
-use crate::{pages::DefaultLayoutData, routes::app_token::generate_app_token};
-use askama::Template;
+use crate::penates::{Shell, public};
+use crate::routes::app_token::generate_app_token;
 use axum::{
     Extension, Form, Json,
     extract::Path,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
 };
 use axum_extra::TypedHeader;
 use chrono::{Duration, Utc};
@@ -96,37 +96,18 @@ pub async fn post_nextcloud_poll<AP: AuthenticationProvider>(
     }
 }
 
-#[derive(Template)]
-#[template(path = "pages/nextcloud_login/form.html")]
-struct NextcloudLoginPage {
-    username: String,
-    app_name: String,
-}
-
-impl DefaultLayoutData for NextcloudLoginPage {
-    fn get_user(&self) -> Option<&Principal> {
-        None
-    }
-}
-
-#[instrument(skip(state))]
+#[instrument(skip(state, shell))]
 pub async fn get_nextcloud_flow(
     Extension(state): Extension<Arc<NextcloudFlows>>,
     Path(flow_id): Path<String>,
+    shell: Shell,
     user: Principal,
-) -> Result<Response, rustical_store::Error> {
-    if let Some(flow) = state.flows.read().await.get(&flow_id) {
-        Ok(Html(
-            NextcloudLoginPage {
-                username: user.displayname.unwrap_or(user.id),
-                app_name: flow.app_name.clone(),
-            }
-            .render()
-            .unwrap(),
-        )
-        .into_response())
-    } else {
-        Ok((StatusCode::NOT_FOUND, "Login flow not found").into_response())
+) -> Response {
+    match state.flows.read().await.get(&flow_id) {
+        Some(flow) if Utc::now() - flow.created_at < Duration::minutes(10) => {
+            public::approve(&shell, &user, &flow.app_name)
+        }
+        _ => public::expired(&shell),
     }
 }
 
@@ -135,44 +116,26 @@ pub struct NextcloudAuthorizeForm {
     app_name: String,
 }
 
-#[derive(Template)]
-#[template(path = "pages/nextcloud_login/success.html")]
-struct NextcloudLoginSuccessPage {
-    app_name: String,
-    user: Principal,
-}
-
-impl DefaultLayoutData for NextcloudLoginSuccessPage {
-    fn get_user(&self) -> Option<&Principal> {
-        Some(&self.user)
-    }
-}
-
-#[instrument(skip(state))]
+#[instrument(skip(state, shell))]
 pub async fn post_nextcloud_flow(
+    shell: Shell,
     user: Principal,
     Extension(state): Extension<Arc<NextcloudFlows>>,
     Path(flow_id): Path<String>,
     TypedHeader(host): TypedHeader<Host>,
     Form(form): Form<NextcloudAuthorizeForm>,
-) -> Result<Response, rustical_store::Error> {
-    if let Some(flow) = state.flows.write().await.get_mut(&flow_id) {
+) -> Response {
+    if let Some(flow) = state.flows.write().await.get_mut(&flow_id)
+        && Utc::now() - flow.created_at < Duration::minutes(10)
+    {
         flow.app_name = form.app_name;
         flow.response = Some(NextcloudSuccessResponse {
             server: format!("https://{host}"),
             login_name: user.id.clone(),
             app_password: generate_app_token(),
         });
-        Ok(Html(
-            NextcloudLoginSuccessPage {
-                app_name: flow.app_name.clone(),
-                user,
-            }
-            .render()
-            .unwrap(),
-        )
-        .into_response())
+        public::success(&shell, &user, &flow.app_name)
     } else {
-        Ok((StatusCode::NOT_FOUND, "Login flow not found").into_response())
+        public::expired(&shell)
     }
 }

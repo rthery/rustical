@@ -6,6 +6,7 @@
 
 mod app_tokens;
 mod mcp;
+mod pages;
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -34,6 +35,13 @@ pub use penates_core::auth::AtriumConfig;
 use app_tokens::{Outcome, REQUEST, RequestCtx};
 
 pub const SERVICE: &str = "diarium";
+
+/// Links the web pages need, set on every request behind [`Penates::wrap`].
+#[derive(Debug, Clone)]
+pub struct Links {
+    /// Atrium's base URL.
+    pub account_url: String,
+}
 /// Path of the MCP endpoint; its resource is `<public_origin>/mcp`.
 const MCP_PATH: &str = "/mcp";
 const MCP_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
@@ -314,6 +322,7 @@ fn request_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> IpAddr {
         )
 }
 
+#[allow(clippy::too_many_lines)]
 async fn authenticate<AP: AuthenticationProvider>(
     State(gate): State<Arc<Gate<AP>>>,
     mut req: Request,
@@ -339,11 +348,17 @@ async fn authenticate<AP: AuthenticationProvider>(
     let principal = match p.sessions.authenticate(req.headers()).await {
         Ok(Some(user)) => match p.principal(&user).await {
             Ok(principal) => Some(principal),
+            Err(PrincipalError::Conflict) if browser => {
+                return pages::name_taken(req.headers(), &user.name, &p.atrium_url);
+            }
             Err(e) => return e.into_response(),
         },
         Ok(None) => None,
         Err(penates_core::Error::AtriumUnavailable(e)) => {
             tracing::warn!(error = %e, "atrium unavailable");
+            if browser {
+                return pages::unavailable(req.headers());
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sign-in service unavailable",
@@ -376,6 +391,11 @@ async fn authenticate<AP: AuthenticationProvider>(
     } else {
         None
     };
+    if browser {
+        req.extensions_mut().insert(Links {
+            account_url: p.atrium_url.clone(),
+        });
+    }
     if let Some(principal) = principal {
         req.extensions_mut().insert(principal);
     }
