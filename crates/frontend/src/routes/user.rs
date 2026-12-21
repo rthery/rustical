@@ -1,36 +1,19 @@
 use std::sync::Arc;
 
-use crate::pages::user::{Section, UserPage};
-use askama::Template;
-use askama_web::WebTemplate;
+use crate::penates::{Shell, devices};
 use axum::{
     Extension,
     extract::Path,
     response::{IntoResponse, Redirect},
 };
-use axum_extra::TypedHeader;
-use headers::{HeaderMapExt, Host, UserAgent};
+use headers::{HeaderMapExt, UserAgent};
 use http::{HeaderMap, StatusCode};
-use rustical_store::auth::{AppToken, AuthenticationProvider, Principal};
-
-impl Section for ProfileSection {
-    fn name() -> &'static str {
-        "profile"
-    }
-}
-
-#[derive(Template, WebTemplate)]
-#[template(path = "components/sections/profile_section.html")]
-pub struct ProfileSection {
-    pub user: Principal,
-    pub app_tokens: Vec<AppToken>,
-    pub davx5_hostname: Option<String>,
-}
+use rustical_store::auth::{AuthenticationProvider, Principal};
 
 pub async fn route_user_named<AP: AuthenticationProvider>(
     Path(user_id): Path<String>,
     Extension(auth_provider): Extension<Arc<AP>>,
-    TypedHeader(host): TypedHeader<Host>,
+    shell: Shell,
     user: Principal,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -39,18 +22,14 @@ pub async fn route_user_named<AP: AuthenticationProvider>(
     }
 
     let ua = headers.typed_get::<UserAgent>();
-    let davx5_hostname =
-        ua.and_then(|ua| ua.as_str().contains("Android").then_some(host.to_string()));
+    let ua = ua.as_ref().map_or("", UserAgent::as_str);
+    let android = ua.contains("Android");
+    let apple = ["iPhone", "iPad", "Macintosh"]
+        .iter()
+        .any(|d| ua.contains(d));
 
-    UserPage {
-        section: ProfileSection {
-            user: user.clone(),
-            app_tokens: auth_provider.get_app_tokens(&user.id).await.unwrap(),
-            davx5_hostname,
-        },
-        user,
-    }
-    .into_response()
+    let tokens = auth_provider.get_app_tokens(&user.id).await.unwrap();
+    devices::page(&shell, &user, &tokens, android, apple)
 }
 
 pub async fn route_get_home(user: Principal) -> Redirect {

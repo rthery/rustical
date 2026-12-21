@@ -1,70 +1,70 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
-
+import { customElement, property, state } from "lit/decorators.js";
+import { alertBox, field, frame, icon, reason, textField } from "./penates.ts";
 
 @customElement("generate-app-token-form")
 export class GenerateAppTokenForm extends LitElement {
-  @property()
-  user: string = ''
-  
-  @property()
-  token: string
-
-  @property()
-  uaApple: boolean = navigator.userAgent.includes('Apple') || navigator.userAgent.includes('macOS') || navigator.userAgent.includes('Macintosh')
-
-  form: Ref<HTMLFormElement> = createRef()
-
   protected override createRenderRoot() {
     return this
   }
 
-  async onSubmit(e: SubmitEvent) {
-    if (e.submitter?.name === 'apple') return;
-    e.preventDefault();
-    const form = this.form.value
-    const data = new URLSearchParams(new FormData(form));
-    const res = await fetch(form.action, {
-      method: form.method,
-      body: data,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
-    });
-    if (!res.ok) {
-      alert('Error: ' + await res.text());
-      return;
-    }
+  @property()
+  user: string = ''
+  @state()
+  token: string = ''
+  @state()
+  error: string = ''
+  name: string = ''
 
-    const token = await res.text();
-    this.token = token
-    form.reset();
+  async onSubmit(e: SubmitEvent) {
+    e.preventDefault()
+    const form = e.target as HTMLFormElement
+    this.name = field(form, 'name')
+    if (!this.name) {
+      this.error = 'Give it a name.'
+      return
+    }
+    const res = await fetch(`/frontend/user/${this.user}/app_token`, {
+      method: 'POST',
+      body: new URLSearchParams({ name: this.name }),
+    })
+    if (!res.ok) {
+      this.error = await reason(res)
+      return
+    }
+    this.token = await res.text()
+    this.querySelector<HTMLDialogElement>('#new-token')?.close()
+    await this.updateComplete
+    this.querySelector<HTMLDialogElement>('#token-secret')?.showModal()
   }
 
-  async copyToken(e: PointerEvent) {
-    await navigator.clipboard.writeText(this.token)
-    e.target.textContent = 'Copied!';
+  async copy(e: Event, text: string) {
+    const button = e.currentTarget as HTMLButtonElement
+    await navigator.clipboard.writeText(text)
+    button.querySelector('span').textContent = 'Copied'
+  }
+
+  secret(label: string, value: string) {
+    return html`<div class="field"><span class="field__label">${label}</span><div class="copy"><code>${value}</code>
+      <button class="btn btn--ghost" type="button" @click=${e => this.copy(e, value)}>${icon('copy')}<span>Copy</span></button></div></div>`
   }
 
   override render() {
     return html`
-      <form method="POST" action=${`/frontend/user/${this.user}/app_token`} @submit=${this.onSubmit} ${ref(this.form)}>
-        <input type="text" name="name" placeholder="App name" required />
-        <div class="generate-actions">
-          <button type="submit" class="primary">Generate</button>
-          ${this.uaApple ? html`
-            <button type="submit" name="apple" value="true">Apple Configuration Profile (contains token)</button>
-          ` : null}
-        </div>
-      </form>
-
-      <div class="token-result" ?hidden="${!this.token}">
-        <p class="token-result-warning">This token will only be shown once. Copy it now and keep it secret.</p>
-        <div class="token-result-row">
-          <code class="token-value">${this.token}</code>
-          <button type="button" @click=${this.copyToken}>Copy</button>
-        </div>
-        <button @click=${() => location.reload()}>Done</button>
-      </div>
-    `
+      ${frame({
+        id: 'new-token', title: 'New app token', submit: 'Create token',
+        onSubmit: e => this.onSubmit(e),
+        onClose: e => { (e.target as HTMLDialogElement).querySelector('form')?.reset(); this.error = '' },
+        body: html`${alertBox(this.error)}${textField('Device or app', 'name', '', 'So you can tell it apart later.', 'Thunderbird on the laptop')}`,
+      })}
+      <dialog class="dialog" id="token-secret" closedby="none" aria-labelledby="token-secret-title" @cancel=${e => e.preventDefault()}>
+        <div class="dialog__head"><h2 class="dialog__title" id="token-secret-title">Copy your token now</h2></div>
+        <div class="dialog__body"><div class="form">
+          <p class="muted">You won't see the token for ${this.name} again. If you lose it, revoke it and make another.</p>
+          ${this.secret('App token', this.token)}
+          ${this.secret('User name', this.user)}
+        </div></div>
+        <div class="dialog__actions"><button class="btn btn--primary" type="button" @click=${() => location.reload()}>I've copied it</button></div>
+      </dialog>`
   }
 }
