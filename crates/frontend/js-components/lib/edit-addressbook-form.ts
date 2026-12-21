@@ -1,19 +1,18 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
+import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
+import { alertBox, field, frame, reason, reloadWith, textField } from "./penates.ts";
 
 @customElement("edit-addressbook-form")
 export class EditAddressbookForm extends LitElement {
-  constructor() {
-    super()
-
-  }
-
   protected override createRenderRoot() {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   principal: string = ''
   @property()
@@ -23,44 +22,29 @@ export class EditAddressbookForm extends LitElement {
   @property()
   description: string = ''
 
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.error = ''
+  }
 
   override render() {
-    return html`
-      <button @click=${() => this.dialog.value.showModal()}>Edit</button>
-      <dialog ${ref(this.dialog)}>
-        <h3>Edit addressbook</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            Displayname
-            <input type="text" .value=${this.displayname} @change=${e => this.displayname = e.target.value} />
-          </label>
-          <label>
-            Description
-            <input type="text" .value=${this.description} @change=${e => this.description = e.target.value} />
-          </label>
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Submit</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close(); this.form.value.reset() }} class="cancel">Cancel</button>
-          </div>
-        </form>
-      </dialog>
-    `
+    return frame({
+      id: this.dialogId, title: 'Edit address book', submit: 'Save',
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        ${textField('Name', 'name', this.displayname)}
+        ${textField('Description (optional)', 'description', this.description)}`,
+    })
   }
 
   async submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!this.principal) {
-      alert("Empty principal")
-      return
-    }
-    if (!this.addr_id) {
-      alert("Empty id")
-      return
-    }
+    const form = e.target as HTMLFormElement
+    this.displayname = field(form, 'name')
+    this.description = field(form, 'description')
     if (!this.displayname) {
-      alert("Empty displayname")
+      this.error = 'Give it a name.'
       return
     }
     let response = await fetch(`/carddav/principal/${this.principal}/${this.addr_id}`, {
@@ -78,7 +62,7 @@ export class EditAddressbookForm extends LitElement {
         </set>
         <remove>
           <prop>
-            ${!this.description ? '<CARD:calendar-description />' : ''}
+            ${!this.description ? '<CARD:addressbook-description />' : ''}
           </prop>
         </remove>
       </propertyupdate>
@@ -87,12 +71,10 @@ export class EditAddressbookForm extends LitElement {
     })
 
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      return
     }
-
-    window.location.reload()
-    return null
+    reloadWith('Saved')
   }
 }
 

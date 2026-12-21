@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use askama::Template;
-use askama_web::WebTemplate;
 use axum::{
     Extension,
     extract::Path,
@@ -10,36 +8,34 @@ use axum::{
 use axum_extra::TypedHeader;
 use headers::Referer;
 use http::StatusCode;
-use rustical_store::{Addressbook, AddressbookStore, auth::Principal};
+use rustical_store::{AddressbookStore, PrefixedCalendarStore, auth::Principal};
 
-use crate::pages::DefaultLayoutData;
+use crate::penates::{Shell, books};
 
-#[derive(Template, WebTemplate)]
-#[template(path = "pages/addressbook.html")]
-struct AddressbookPage {
-    addressbook: Addressbook,
-    user: Principal,
-}
-
-impl DefaultLayoutData for AddressbookPage {
-    fn get_user(&self) -> Option<&Principal> {
-        Some(&self.user)
-    }
-}
-
-pub async fn route_addressbook<AS: AddressbookStore>(
+pub async fn route_addressbook<AS: AddressbookStore + PrefixedCalendarStore>(
     Path((owner, addrbook_id)): Path<(String, String)>,
     Extension(store): Extension<Arc<AS>>,
+    shell: Shell,
     user: Principal,
 ) -> Result<Response, rustical_store::Error> {
     if !user.is_principal(&owner) {
         return Ok(StatusCode::UNAUTHORIZED.into_response());
     }
-    Ok(AddressbookPage {
-        addressbook: store.get_addressbook(&owner, &addrbook_id, true).await?,
-        user,
-    }
-    .into_response())
+    let addressbook = store.get_addressbook(&owner, &addrbook_id, true).await?;
+    let meta = store.addressbook_metadata(&owner, &addrbook_id).await?;
+    let birthday_id = format!("{}{}", AS::PREFIX, addrbook_id);
+    let has_birthdays = match store.get_calendar(&owner, &birthday_id, true).await {
+        Ok(_) => true,
+        Err(rustical_store::Error::NotFound) => false,
+        Err(err) => return Err(err),
+    };
+    Ok(books::one(
+        &shell,
+        &user,
+        &meta,
+        has_birthdays,
+        &addressbook,
+    ))
 }
 
 pub async fn route_addressbook_restore<AS: AddressbookStore>(

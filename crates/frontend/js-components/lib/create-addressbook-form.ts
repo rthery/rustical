@@ -1,78 +1,52 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
+import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
+import { alertBox, field, frame, ownerField, reason, reloadWith, textField } from "./penates.ts";
 
 @customElement("create-addressbook-form")
 export class CreateAddressbookForm extends LitElement {
-  constructor() {
-    super()
-
-  }
-
   protected override createRenderRoot() {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   user: string = ''
-  @property()
+
   principal: string = ''
-  @property()
-  addr_id: string = self.crypto.randomUUID()
-  @property()
+  addr_id: string = ''
   displayname: string = ''
-  @property()
   description: string = ''
 
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.error = ''
+  }
 
   override render() {
-    return html`
-      <button class="primary" @click=${() => this.dialog.value.showModal()}>Create addressbook</button>
-      <dialog ${ref(this.dialog)}>
-        <h3>Create addressbook</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            principal (for group addressbooks)
-            <select .value=${this.user} @change=${e => this.principal = e.target.value}>
-              <option .value=${this.user}>${this.user}</option>
-              ${window.rusticalUser.memberships.map(membership => html`
-                <option .value=${membership}>${membership}</option>
-              `)}
-            </select>
-          </label>
-          <label>
-            id
-            <input type="text" .value=${this.addr_id} @change=${e => this.addr_id = e.target.value} />
-          </label>
-          <label>
-            Displayname
-            <input type="text" .value=${this.displayname} @change=${e => this.displayname = e.target.value} />
-          </label>
-          <label>
-            Description
-            <input type="text" .value=${this.description} @change=${e => this.description = e.target.value} />
-          </label>
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Create</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close(); this.form.value.reset() }} class="cancel">Cancel</button>
-          </div>
-        </form>
-      </dialog>
-    `
+    return frame({
+      id: this.dialogId, title: 'New address book', submit: 'Create address book',
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        ${textField('Name', 'name', '', undefined, 'Family')}
+        ${ownerField(this.user)}
+        ${textField('Description (optional)', 'description')}`,
+    })
   }
 
   async submit(e: SubmitEvent) {
-    console.log(this.displayname)
     e.preventDefault()
-    if (!this.addr_id) {
-      alert("Empty id")
-      return
-    }
+    const form = e.target as HTMLFormElement
+    this.principal = field(form, 'owner')
+    this.addr_id = self.crypto.randomUUID()
+    this.displayname = field(form, 'name')
+    this.description = field(form, 'description')
     if (!this.displayname) {
-      alert("Empty displayname")
+      this.error = 'Give it a name.'
       return
     }
     let response = await fetch(`/carddav/principal/${this.principal || this.user}/${this.addr_id}`, {
@@ -94,12 +68,10 @@ export class CreateAddressbookForm extends LitElement {
     })
 
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      return
     }
-
-    window.location.reload()
-    return null
+    reloadWith(`${this.displayname} created`)
   }
 }
 

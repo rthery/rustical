@@ -1,87 +1,93 @@
-import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators.js";
-import { Ref, createRef, ref } from 'lit/directives/ref.js';
+import { html, LitElement, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators.js";
+import { escapeXml } from ".";
+import { alertBox, field, frame, icon, LIMIT_MB, ownerField, reason, reloadWith, textField } from "./penates.ts";
 
 @customElement("import-addressbook-form")
 export class ImportAddressbookForm extends LitElement {
-  constructor() {
-    super()
-  }
-
   protected override createRenderRoot() {
     return this
   }
 
+  @property({ attribute: 'dialog-id' })
+  dialogId: string
+  @state()
+  error: string = ''
   @property()
   user: string = ''
-  @property()
-  principal: string
-  @property()
-  addressbook_id: string = self.crypto.randomUUID()
+  @state()
+  file: File | null = null
+  @state()
+  busy: boolean = false
+  name: string = ''
 
-  dialog: Ref<HTMLDialogElement> = createRef()
-  form: Ref<HTMLFormElement> = createRef()
-  file: File;
+  reset(e: Event) {
+    (e.target as HTMLDialogElement).querySelector('form')?.reset()
+    this.file = null
+    this.name = ''
+    this.error = ''
+  }
 
+  tooLarge() {
+    return this.file && this.file.size > LIMIT_MB * 1e6
+  }
+
+  async choose(e: Event) {
+    this.error = ''
+    this.file = (e.target as HTMLInputElement).files?.[0] ?? null
+    if (this.tooLarge()) {
+      this.error = `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`
+    }
+    this.requestUpdate()
+    await this.updateComplete
+    const input = this.querySelector<HTMLInputElement>('input[name=name]')
+    if (input && this.name) input.value = this.name
+  }
 
   override render() {
-    return html`
-      <button @click=${() => this.dialog.value.showModal()}>Import addressbook</button>
-      <dialog ${ref(this.dialog)}>
-        <h3>Import addressbook</h3>
-        <form @submit=${this.submit} ${ref(this.form)}>
-          <label>
-            principal (for group addressbook)
-            <select name="principal" required .value=${this.user} @change=${e => this.principal = e.target.value}>
-              <option .value=${this.user}>${this.user}</option>
-              ${window.rusticalUser.memberships.map(membership => html`
-                <option .value=${membership}>${membership}</option>
-              `)}
-            </select>
-          </label>
-          <label>
-            id
-            <input type="text" required .value=${this.addressbook_id} @change=${e => this.addressbook_id = e.target.value} />
-          </label>
-          <label>
-            file
-            <input type="file" accept="text/vcard" required @change=${e => this.file = e.target.files[0]} />
-          </label>
-          <div class="margin-top-m">
-            <button type="submit" class="primary">Import</button>
-            <button type="submit" @click=${event => { event.preventDefault(); this.dialog.value.close(); this.form.value.reset() }} class="cancel">Cancel</button>
-          </div>
-      </form>
-      </dialog>
-        `
+    return frame({
+      id: this.dialogId, title: 'Import contacts', submit: 'Import', disabled: !this.file || this.tooLarge() || this.busy,
+      onSubmit: e => this.submit(e), onClose: e => this.reset(e),
+      body: html`
+        ${alertBox(this.error)}
+        <label class="file">${icon('file-up')}<span><strong>Choose a .vcf file</strong><span class="help">Up to ${LIMIT_MB} MB</span>
+          <input type="file" accept="text/vcard,.vcf" @change=${e => this.choose(e)}></span></label>
+        ${textField('Name', 'name', '', "Contact files don't carry a name, so choose one.")}
+        ${ownerField(this.user)}
+        <p class="note">${icon('info')}<span>This always makes a new address book. It never changes one you already have.</span></p>`,
+    })
   }
 
   async submit(e: SubmitEvent) {
     e.preventDefault()
-    this.principal ||= this.user
-    if (!this.principal) {
-      alert("Empty principal")
+    if (!this.file || this.tooLarge()) return
+    const form = e.target as HTMLFormElement
+    const name = field(form, 'name')
+    if (!name) {
+      this.error = 'Give it a name.'
       return
     }
-    if (!this.addressbook_id) {
-      alert("Empty id")
-      return
-    }
-    let response = await fetch(`/carddav/principal/${this.principal}/${this.addressbook_id}`, {
+    const url = `/carddav/principal/${field(form, 'owner')}/${self.crypto.randomUUID()}`
+    this.busy = true
+    const response = await fetch(url, {
       method: 'IMPORT',
-      headers: {
-        'Content-Type': 'text/vcard'
-      },
+      headers: { 'Content-Type': 'text/vcard' },
       body: this.file,
     })
-
     if (response.status >= 400) {
-      alert(`Error ${response.status}: ${await response.text()}`)
-      return null
+      this.error = await reason(response)
+      this.busy = false
+      return
     }
-
-    window.location.reload()
-    return null
+    if (name) {
+      const named = await fetch(url, {
+        method: 'PROPPATCH',
+        headers: { 'Content-Type': 'application/xml' },
+        body: `<propertyupdate xmlns="DAV:"><set><prop><displayname>${escapeXml(name)}</displayname></prop></set></propertyupdate>`
+      })
+      if (named.status >= 400) console.error('naming the import failed', named.status)
+    }
+    reloadWith(name ? `${name} imported` : 'Imported')
   }
 }
 
