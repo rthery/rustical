@@ -115,6 +115,9 @@ async fn setup() -> Ctx {
     };
     let penates = Arc::new(Penates::new(db, atrium, principals.clone(), ORIGIN).unwrap());
     let push = penates.sessions().start().await.unwrap();
+    let mcp = penates
+        .mcp_server(addr_store.clone(), cal_store.clone())
+        .unwrap();
     let app = make_app(
         addr_store,
         cal_store,
@@ -131,7 +134,7 @@ async fn setup() -> Ctx {
         false,
         4,
     );
-    let app = penates.wrap(app, None).unwrap();
+    let app = penates.wrap(app, Some(mcp), None).unwrap();
     Ctx {
         app,
         penates,

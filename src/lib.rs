@@ -192,6 +192,7 @@ pub async fn cmd_serve(
     let app = match &penates {
         Some((penates, _)) => penates.wrap(
             app_with!(penates.auth_provider()),
+            Some(penates.mcp_server(addr_store.clone(), cal_store.clone())?),
             config.http.trusted_proxy,
         )?,
         None => app_with!(principal_store.clone()),

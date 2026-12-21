@@ -144,6 +144,8 @@ similar-asserts.workspace = true
 tempfile = "3.27"
 reqwest = { workspace = true, features = ["cookies", "form"] }
 figment = { version = "0.10", features = ["env", "toml", "test"] }
+serde_json.workspace = true
+rustical_ical.workspace = true
 
 [dependencies]
 rustical_store.workspace = true

@@ -5,6 +5,7 @@
 //! file as `RustiCal`'s data.
 
 mod app_tokens;
+mod mcp;
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -22,6 +23,7 @@ use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
 use penates_core::http::{HttpConfig, client_ip, harden_with, normalize_origin, same_origin};
+use penates_core::mcp::McpServer;
 use penates_core::tokens::Limiter;
 use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
 use serde::Deserialize;
@@ -32,6 +34,9 @@ pub use penates_core::auth::AtriumConfig;
 use app_tokens::{Outcome, REQUEST, RequestCtx};
 
 pub const SERVICE: &str = "diarium";
+/// Path of the MCP endpoint; its resource is `<public_origin>/mcp`.
+const MCP_PATH: &str = "/mcp";
+const MCP_METADATA_PATH: &str = "/.well-known/oauth-protected-resource/mcp";
 
 const USER_SCHEMA: &str = "
 CREATE TABLE user (
@@ -151,11 +156,12 @@ impl<AP: AuthenticationProvider> Penates<AP> {
         Arc::clone(&self.token_auth)
     }
 
-    /// `/auth/*` (with core's hardening) in front of `app`, whose frontend and DAV routes
-    /// see the Atrium user as their `Principal`.
+    /// `/auth/*` and `mcp` (with core's hardening) in front of `app`, whose frontend and
+    /// DAV routes see the Atrium user as their `Principal`. `mcp` does its own bearer auth.
     pub fn wrap(
         self: &Arc<Self>,
         app: Router,
+        mcp: Option<McpServer>,
         trusted_proxy: Option<IpAddr>,
     ) -> std::io::Result<Router> {
         let http = HttpConfig {
@@ -163,7 +169,11 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             public_origin: self.public_origin.clone(),
             trusted_proxy,
         };
-        let auth = harden_with(self.sessions.router(), &http, &[&self.atrium_url])?;
+        let mut core = self.sessions.router();
+        if let Some(mcp) = mcp {
+            core = core.merge(mcp.router());
+        }
+        let auth = harden_with(core, &http, &[&self.atrium_url])?;
         Ok(Router::new()
             .route("/frontend/login", get(login_page))
             .route("/frontend/logout", post(logout::<AP>))
@@ -180,9 +190,12 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     }
 
     /// The principal of an Atrium user, created on their first request.
-    async fn principal(&self, user: &User) -> Result<Principal, Response> {
+    async fn principal(&self, user: &User) -> Result<Principal, PrincipalError> {
         let provider = &self.auth_provider;
-        let existing = provider.get_principal(&user.name).await.map_err(internal)?;
+        let existing = provider
+            .get_principal(&user.name)
+            .await
+            .map_err(PrincipalError::internal)?;
         let principal = if let Some(p) = existing {
             p
         } else {
@@ -195,23 +208,23 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             };
             match provider.insert_principal(new, false).await {
                 Ok(()) | Err(rustical_store::Error::AlreadyExists) => {}
-                Err(e) => return Err(internal(e)),
+                Err(e) => return Err(PrincipalError::internal(e)),
             }
             provider
                 .get_principal(&user.name)
                 .await
-                .map_err(internal)?
-                .ok_or_else(|| internal("principal vanished"))?
+                .map_err(PrincipalError::internal)?
+                .ok_or_else(|| PrincipalError::internal("principal vanished"))?
         };
         if principal.principal_type != PrincipalType::Individual {
             tracing::warn!(user = user.id, name = %user.name, "atrium user matches a non-individual principal");
-            return Err((StatusCode::FORBIDDEN, "account conflict").into_response());
+            return Err(PrincipalError::Conflict);
         }
         self.record_user(user).await?;
         Ok(principal)
     }
 
-    async fn record_user(&self, user: &User) -> Result<(), Response> {
+    async fn record_user(&self, user: &User) -> Result<(), PrincipalError> {
         let known = |list: &Mutex<Vec<i64>>| {
             list.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -234,10 +247,34 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, user = id, "cannot record the signed-in user");
-                (StatusCode::FORBIDDEN, "account conflict").into_response()
+                PrincipalError::Conflict
             })?;
         remember(&self.known_users, id);
         Ok(())
+    }
+}
+
+/// Why an Atrium user has no principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrincipalError {
+    Internal,
+    /// The name belongs to a non-individual principal or another user.
+    Conflict,
+}
+
+impl PrincipalError {
+    fn internal(e: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %e, "principal lookup failed");
+        Self::Internal
+    }
+}
+
+impl IntoResponse for PrincipalError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Self::Conflict => (StatusCode::FORBIDDEN, "account conflict").into_response(),
+        }
     }
 }
 
@@ -284,7 +321,11 @@ async fn authenticate<AP: AuthenticationProvider>(
 ) -> Response {
     let p = &gate.penates;
     let path = req.uri().path();
-    if path.starts_with("/auth/") || path == "/healthz" {
+    if path.starts_with("/auth/")
+        || path == "/healthz"
+        || path == MCP_PATH
+        || path == MCP_METADATA_PATH
+    {
         return next.run(req).await;
     }
     let browser = is_browser_path(path);
@@ -298,7 +339,7 @@ async fn authenticate<AP: AuthenticationProvider>(
     let principal = match p.sessions.authenticate(req.headers()).await {
         Ok(Some(user)) => match p.principal(&user).await {
             Ok(principal) => Some(principal),
-            Err(res) => return res,
+            Err(e) => return e.into_response(),
         },
         Ok(None) => None,
         Err(penates_core::Error::AtriumUnavailable(e)) => {
