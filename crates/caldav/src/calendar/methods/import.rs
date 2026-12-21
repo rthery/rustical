@@ -57,11 +57,10 @@ pub async fn route_import<C: CalendarStore, DP: DavPushStore>(
         .map(|prop| prop.value.clone());
 
     // Make sure timezone is valid
-    if let Some(timezone_id) = timezone_id.as_ref() {
-        assert!(
-            vtimezones_rs::VTIMEZONES.contains_key(timezone_id),
-            "Invalid calendar timezone id"
-        );
+    if let Some(timezone_id) = timezone_id.as_ref()
+        && !vtimezones_rs::VTIMEZONES.contains_key(timezone_id)
+    {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid calendar timezone id").into_response());
     }
     // // Extract necessary component types
     let mut cal_components = vec![];

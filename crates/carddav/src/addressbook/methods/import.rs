@@ -26,14 +26,17 @@ pub async fn route_import<AS: AddressbookStore, DP: DavPushStore>(
 
     let mut objects = vec![];
     for res in parser {
-        let mut card = res.unwrap();
-        let uid = card.get_uid();
-        if uid.is_none() {
-            card.set_uid(Some(Uuid::new_v4().to_string()));
-        }
-        // TODO: Make nicer
-        let uid = card.get_uid().unwrap();
-        objects.push((uid.to_owned(), card.into()));
+        let mut card = match res {
+            Ok(card) => card,
+            Err(err) => return Ok((StatusCode::BAD_REQUEST, err.to_string()).into_response()),
+        };
+        let existing = card.get_uid().map(ToOwned::to_owned);
+        let uid = existing.unwrap_or_else(|| {
+            let uid = Uuid::new_v4().to_string();
+            card.set_uid(Some(uid.clone()));
+            uid
+        });
+        objects.push((uid, card.into()));
     }
 
     if objects.is_empty() {

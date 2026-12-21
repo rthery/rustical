@@ -698,3 +698,39 @@ async fn failed_token_checks_are_rate_limited() {
     );
     ctx.push.abort();
 }
+
+#[tokio::test]
+async fn bad_import_files_answer_400() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    let token = new_app_token(&ctx.app, &cookie, "import").await;
+    let cases = [
+        (
+            "/caldav/principal/romain/bad-tz",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nX-WR-TIMEZONE:Nowhere/Town\r\nEND:VCALENDAR\r\n",
+        ),
+        (
+            "/carddav/principal/romain/bad-card",
+            "BEGIN:VCARD\r\nnot a card\r\n",
+        ),
+    ];
+    for (uri, body) in cases {
+        use headers::HeaderMapExt;
+        let mut req = Request::builder()
+            .method("IMPORT")
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:7105")
+            .body(Body::from(body))
+            .unwrap();
+        req.headers_mut()
+            .typed_insert(headers::Authorization::basic("romain", &token));
+        assert_eq!(
+            send(&ctx.app, req).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{uri}"
+        );
+    }
+    atrium.abort();
+    ctx.push.abort();
+}

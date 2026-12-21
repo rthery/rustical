@@ -78,7 +78,7 @@ pub async fn route_post_app_token<AP: AuthenticationProvider>(
         hdrs.typed_insert(
             ContentType::from_str("application/x-apple-aspen-config; charset=utf-8").unwrap(),
         );
-        let filename = format!("rustical-{user_id}.mobileconfig");
+        let filename = format!("diarium-{user_id}.mobileconfig");
         let filename = rfc_3986_percent_encode(&filename);
         hdrs.insert(
             header::CONTENT_DISPOSITION,
@@ -100,5 +100,5 @@ pub async fn route_delete_app_token<AP: AuthenticationProvider>(
 ) -> Result<Redirect, rustical_store::Error> {
     assert_eq!(user_id, user.id);
     auth_provider.remove_app_token(&user.id, &token_id).await?;
-    Ok(Redirect::to("/frontend/user"))
+    Ok(Redirect::to(&format!("/frontend/user/{user_id}")))
 }
