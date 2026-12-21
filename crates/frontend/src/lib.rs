@@ -16,6 +16,7 @@ use rustical_store::{
     auth::{AuthenticationProvider, middleware::AuthenticationLayer},
 };
 use std::sync::Arc;
+use tower_http::catch_panic::CatchPanicLayer;
 use url::Url;
 
 mod assets;
@@ -23,10 +24,12 @@ mod config;
 pub mod nextcloud_login;
 mod oidc_user_store;
 pub(crate) mod pages;
+mod penates;
 mod routes;
 
 pub use config::FrontendConfig;
 use oidc_user_store::OidcUserStore;
+pub use penates::PayloadLimit;
 
 use crate::routes::{
     addressbook::{route_addressbook, route_addressbook_restore},
@@ -61,6 +64,8 @@ pub fn frontend_router<
             "/{user}/app_token/{id}/delete",
             post(route_delete_app_token::<AP>),
         )
+        // Trash
+        .route("/{user}/trash", get(penates::trash::route_trash::<CS, AS>))
         // Calendar
         .route("/{user}/calendar", get(route_calendars::<CS>))
         .route("/{user}/calendar/{calendar}", get(route_calendar::<CS>))
@@ -78,6 +83,8 @@ pub fn frontend_router<
             "/{user}/addressbook/{addressbook}/restore",
             post(route_addressbook_restore::<AS>),
         )
+        .layer(CatchPanicLayer::new())
+        .layer(middleware::from_fn(penates::load_error))
         .layer(middleware::from_fn(unauthorized_handler));
 
     let router = Router::new()
@@ -124,6 +131,7 @@ pub fn frontend_router<
     Router::new()
         .nest(prefix, router)
         .route("/", get(async || Redirect::to(prefix)))
+        .merge(penates::assets_router())
 }
 
 async fn unauthorized_handler(mut request: Request, next: Next) -> Response {

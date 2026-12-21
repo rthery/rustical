@@ -1,4 +1,5 @@
 use crate::config::NextcloudLoginConfig;
+use axum::Extension;
 use axum::Router;
 use axum::body::{Body, HttpBody};
 use axum::extract::{DefaultBodyLimit, Request};
@@ -131,6 +132,7 @@ pub fn make_app<
             frontend_config,
             oidc_config,
         ));
+        router = router.layer(Extension(rustical_frontend::PayloadLimit(payload_limit_mb)));
     }
 
     if nextcloud_login_config.enabled {

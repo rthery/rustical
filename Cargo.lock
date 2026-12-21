@@ -533,15 +533,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono-humanize"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "799627e6b4d27827a814e837b9d8a504832086081806d45b1afa34dc982b023b"
-dependencies = [
- "chrono",
-]
-
-[[package]]
 name = "chrono-tz"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2313,6 +2304,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "maud"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1129c3b3978ae78a5973e5d3c44ac8d5cbbfd97b5a4c837b68308ce2eeab0e6e"
+dependencies = [
+ "axum-core",
+ "http",
+ "itoa",
+ "maud_macros",
+]
+
+[[package]]
+name = "maud_macros"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d48f330f2c75758717d4027033ad8f233da16c60a4c487f6aa48e87c3202f63a"
+dependencies = [
+ "proc-macro2",
+ "proc-macro2-diagnostics 0.11.0",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2819,7 +2834,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bab5b985dc082b345f812b7df84e1bef27e7207b39e448439ba8bd69c93f147"
 dependencies = [
  "proc-macro2",
- "proc-macro2-diagnostics",
+ "proc-macro2-diagnostics 0.10.1",
  "quote",
  "syn 2.0.119",
 ]
@@ -2845,7 +2860,7 @@ dependencies = [
 [[package]]
 name = "penates-core"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=9ebd2f8d451ce85cf4530a7f27381aa5d45ac890#9ebd2f8d451ce85cf4530a7f27381aa5d45ac890"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=2dd03df127da5a0c3cf343313e325d96a44c3ec8#2dd03df127da5a0c3cf343313e325d96a44c3ec8"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -2861,6 +2876,16 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "penates-ui"
+version = "0.1.0"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=2dd03df127da5a0c3cf343313e325d96a44c3ec8#2dd03df127da5a0c3cf343313e325d96a44c3ec8"
+dependencies = [
+ "axum",
+ "maud",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3166,6 +3191,18 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
+]
+
+[[package]]
+name = "proc-macro2-diagnostics"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df921e1ef974ebc8dd9effdb0c037a96928ae8cbf871438e02d6fd67204b595e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "version_check",
 ]
 
 [[package]]
@@ -3933,19 +3970,21 @@ dependencies = [
  "axum",
  "axum-extra",
  "chrono",
- "chrono-humanize",
  "futures-core",
  "headers",
  "hex",
  "http",
  "itertools 0.16.0",
+ "maud",
  "mime_guess",
+ "penates-ui",
  "percent-encoding",
  "rand 0.10.5",
  "rust-embed",
  "rustical_dav",
  "rustical_ical",
  "rustical_oidc",
+ "rustical_penates",
  "rustical_store",
  "serde",
  "serde_json",
@@ -4005,7 +4044,9 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "http",
+ "maud",
  "penates-core",
+ "penates-ui",
  "rustical_ical",
  "rustical_store",
  "serde",
