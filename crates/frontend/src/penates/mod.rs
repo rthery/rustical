@@ -12,9 +12,10 @@ use maud::{Html as Markup, html};
 use penates_ui::assets::Asset;
 use penates_ui::shell::{Account, Page, Service, glyph};
 use penates_ui::{Lang, Prefs};
-use rustical_penates::Links;
+use rustical_penates::{Links, ServiceLink};
 use rustical_store::auth::Principal;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 pub mod books;
 pub mod calendars;
@@ -58,6 +59,7 @@ pub struct PayloadLimit(pub usize);
 pub struct Shell {
     prefs: Prefs,
     account_url: Option<String>,
+    services: Arc<[ServiceLink]>,
     limit_mb: usize,
     host: String,
 }
@@ -71,9 +73,14 @@ impl<S: Send + Sync> FromRequestParts<S> for Shell {
         prefs.lang = Lang::En;
         let links = parts.extract::<Extension<Links>>().await.ok();
         let limit = parts.extract::<Extension<PayloadLimit>>().await.ok();
+        let (account_url, services) = links.map_or_else(
+            || (None, Arc::from([])),
+            |Extension(l)| (Some(l.account_url), l.services),
+        );
         Ok(Self {
             prefs,
-            account_url: links.map(|Extension(l)| l.account_url),
+            account_url,
+            services,
             limit_mb: limit.map_or(4, |Extension(l)| l.0),
             host: host(&parts.headers),
         })
@@ -145,7 +152,9 @@ impl Shell {
             name: "Diarium",
             url: &home,
         };
+        let launcher = Service::list(self.services.iter().map(ServiceLink::parts));
         let mut page = Page::new(self.prefs, title, service);
+        page.launcher = &launcher;
         let groups = user.memberships_without_self().join(", ");
         let detail = if groups.is_empty() {
             user.id.clone()

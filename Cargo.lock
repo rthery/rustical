@@ -2860,7 +2860,7 @@ dependencies = [
 [[package]]
 name = "penates-core"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=3a641621fd5e810f6657ba938e66b8a2d653c159#3a641621fd5e810f6657ba938e66b8a2d653c159"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=c5d781143f7157fc14e18fe0988d6bb2ba2a161f#c5d781143f7157fc14e18fe0988d6bb2ba2a161f"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -2883,7 +2883,7 @@ dependencies = [
 [[package]]
 name = "penates-ui"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=3a641621fd5e810f6657ba938e66b8a2d653c159#3a641621fd5e810f6657ba938e66b8a2d653c159"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=c5d781143f7157fc14e18fe0988d6bb2ba2a161f#c5d781143f7157fc14e18fe0988d6bb2ba2a161f"
 dependencies = [
  "axum",
  "maud",

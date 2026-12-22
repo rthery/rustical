@@ -36,7 +36,7 @@ use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
 use serde::Deserialize;
 
 pub use app_tokens::TokenAuth;
-pub use penates_core::auth::AtriumConfig;
+pub use penates_core::auth::{AtriumConfig, ServiceLink};
 
 use app_tokens::{Outcome, REQUEST, RequestCtx};
 
@@ -47,6 +47,8 @@ pub const SERVICE: &str = "diarium";
 pub struct Links {
     /// Atrium's base URL.
     pub account_url: String,
+    /// The services the signed-in user may open, empty without one.
+    pub services: Arc<[ServiceLink]>,
 }
 /// Path of the MCP endpoint; its resource is `<public_origin>/mcp`.
 const MCP_PATH: &str = "/mcp";
@@ -415,9 +417,13 @@ async fn authenticate<AP: AuthenticationProvider>(
         // site must not write with it.
         req.headers_mut().remove(COOKIE);
     }
+    let mut services: Arc<[ServiceLink]> = Arc::from([]);
     let principal = match p.sessions.authenticate(req.headers()).await {
         Ok(Some(user)) => match p.principal(&user).await {
-            Ok(principal) => Some(principal),
+            Ok(principal) => {
+                services = p.sessions.services(&user);
+                Some(principal)
+            }
             Err(PrincipalError::Conflict) if browser => {
                 return pages::name_taken(req.headers(), &user.name, &p.atrium_url);
             }
@@ -479,6 +485,7 @@ async fn authenticate<AP: AuthenticationProvider>(
     if browser {
         req.extensions_mut().insert(Links {
             account_url: p.atrium_url.clone(),
+            services,
         });
     }
     if let Some(principal) = principal {

@@ -6,8 +6,8 @@ use axum::extract::Request;
 use axum::response::Response;
 use http::{Method, StatusCode, header};
 use penates_core::auth::{
-    AtriumConfig, AtriumRequest, Grant, Push, Reply, Role, User, UserState, bind_socket, call,
-    read_message, socket_path, write_message,
+    AtriumConfig, AtriumRequest, Grant, Push, Reply, Role, ServiceLink, User, UserState,
+    bind_socket, call, read_message, socket_path, write_message,
 };
 use rustical::app::make_app;
 use rustical::config::{
@@ -66,6 +66,16 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
                 }
                 AtriumRequest::UserState { .. } => {
                     write_message(&mut stream, &Reply::Ok(current))
+                        .await
+                        .unwrap();
+                }
+                AtriumRequest::Services { .. } => {
+                    let list = ["atrium", "diarium"].map(|id| ServiceLink {
+                        id: id.to_owned(),
+                        name: id.to_owned(),
+                        url: format!("https://{id}.test/"),
+                    });
+                    write_message(&mut stream, &Reply::Ok(list.to_vec()))
                         .await
                         .unwrap();
                 }
@@ -558,7 +568,10 @@ async fn app_token_follows_the_credential_epoch() {
     assert!(checked > 0);
     assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
     let page = send(&ctx.app, get("/frontend/user/romain", Some(&cookie))).await;
-    assert!(body_text(page).await.contains("phone"));
+    let page = body_text(page).await;
+    assert!(page.contains("phone"));
+    assert!(page.contains(r#"href="https://diarium.test/" aria-current="page""#));
+    assert!(page.contains(r#"href="https://atrium.test/""#));
 
     // A token never opens the frontend.
     let mut basic = get("/frontend/user/romain", None);
