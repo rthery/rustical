@@ -15,9 +15,9 @@ use super::{
     AddressbookStore, AuthenticationProvider, Calendar, CalendarInnerData, CalendarObject,
     CalendarObjectType, CalendarReadStore, CalendarWriteStore, ContentLine, ContentLineParser,
     Deserialize, IcalEvent, MAX_TITLE, McpCaller, PRODID, Principal, Span, TimeDelta, ToolError,
-    ToolOutput, Tools, Utc, Value, args, calendar_id, check_edited, date_arg, edited, generate,
-    holds_events, id_arg, import_event, invalid, is_recurring, json, line, parse_lines, span,
-    span_fields, stamp, store_err, unescape, value_tz, fmt_value, raw_prop,
+    ToolOutput, Tools, Utc, Value, args, calendar_id, check_edited, date_arg, edited, fmt_value,
+    generate, holds_events, id_arg, import_event, invalid, is_recurring, json, line, parse_lines,
+    raw_prop, span, span_fields, stamp, store_err, unescape, value_tz,
 };
 
 const NUNTIUM: &str = "nuntium";
@@ -480,7 +480,7 @@ impl Parsed {
 }
 
 /// The lowercase address of an ORGANIZER or ATTENDEE, `None` unless it is a plain one.
-fn address(l: &ContentLine) -> Option<String> {
+pub(super) fn address(l: &ContentLine) -> Option<String> {
     let value = l.value.trim();
     let scheme = value.get(..7)?;
     if !scheme.eq_ignore_ascii_case("mailto:") {
@@ -500,6 +500,22 @@ fn plain_address(value: &str) -> Option<String> {
             .all(|b| b.is_ascii_graphic() && !b"<>()[],;:\\\"".contains(&b))
         && !domain.contains('@');
     ok.then(|| value.to_ascii_lowercase())
+}
+
+/// The `attendees` argument of a tool: distinct plain addresses.
+pub(super) fn guest_addresses(given: &[String]) -> Result<Vec<String>, ToolError> {
+    if given.len() > MAX_RECIPIENTS {
+        return Err(invalid(format!("at most {MAX_RECIPIENTS} attendees")));
+    }
+    let mut out = Vec::with_capacity(given.len());
+    for value in given {
+        let address = plain_address(value)
+            .ok_or_else(|| invalid("attendees must be plain email addresses"))?;
+        if !out.contains(&address) {
+            out.push(address);
+        }
+    }
+    Ok(out)
 }
 
 /// The shared fields of an event, without vendor parameters.
@@ -887,7 +903,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     }
 
     /// The address of the user's mailbox: who they are in an invitation.
-    async fn own_address(&self, user: i64) -> Result<String, ToolError> {
+    pub(super) async fn own_address(&self, user: i64) -> Result<String, ToolError> {
         let address: String = self.ask(user, "itip_address", &json!({})).await?;
         plain_address(&address).ok_or_else(|| invalid("the mail address cannot be used"))
     }
@@ -1019,7 +1035,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .map_err(store_err)?;
         let event =
             object.get_uid() == uid && object.get_object_type() == CalendarObjectType::Event;
-        event.then_some((id, object, true)).ok_or(ToolError::NotFound)
+        event
+            .then_some((id, object, true))
+            .ok_or(ToolError::NotFound)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1128,7 +1146,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         let sent = self.send_itip(caller.user.id, &message).await?;
         // The guests' calendars compare the next mail with this one.
-        if let Err(e) = self.save_sent(&cal, &object_id, &object, deleted, &calendar).await {
+        if let Err(e) = self
+            .save_sent(&cal, &object_id, &object, deleted, &calendar)
+            .await
+        {
             tracing::warn!(error = ?e, user = caller.user.id, "sent event not updated");
         }
         tracing::info!(

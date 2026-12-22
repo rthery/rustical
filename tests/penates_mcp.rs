@@ -1725,7 +1725,13 @@ async fn an_invitation_does_not_replace_the_trash() {
     assert_eq!(ctx.sent().len(), 0);
 
     // The trashed event is found by its uid, whatever a phone named it.
-    ok(a, "ann", "invitation_send", dinner("cancellation", &json!({}))).await;
+    ok(
+        a,
+        "ann",
+        "invitation_send",
+        dinner("cancellation", &json!({})),
+    )
+    .await;
     assert_eq!(ctx.sent()[0]["method"], "CANCEL");
 }
 
@@ -1781,6 +1787,88 @@ async fn the_card_names_every_changed_date() {
     args["changed_dates"] = entry["changed_dates"].clone();
     ok(a, "ann", "invitation_respond", args).await;
     assert_eq!(ctx.sent().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_are_stored_without_a_mail() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let create = |attendees: Value| {
+        json!({"calendar_id": "ann/home", "title": "Party", "start": "2035-06-12T20:00:00+02:00",
+               "end": "2035-06-12T22:00:00+02:00", "attendees": attendees})
+    };
+    for (bad, why) in [
+        (json!(["not an address"]), "plain email"),
+        (json!(["bob@example.net\r\nSUMMARY:x"]), "plain email"),
+        (json!(["ANN@example.org"]), "own address"),
+        (json!(vec!["a@example.net"; 51]), "at most 50"),
+    ] {
+        let refused = call(a, "ann", "event_create", create(bad))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    let guests = json!(["bob@example.net", "cyd@example.net", "Bob@example.net"]);
+    let made = ok(a, "ann", "event_create", create(guests)).await;
+    let uid = made["uid"].as_str().unwrap().to_owned();
+    let stored = ctx.stored(&uid).await;
+    assert!(
+        stored.contains("ORGANIZER:mailto:ann@example.org"),
+        "{stored}"
+    );
+    assert_eq!(stored.matches("ATTENDEE").count(), 2, "{stored}");
+    assert_eq!(ctx.sent().len(), 0);
+
+    // Bob answered; a new list keeps that and drops Cyd.
+    let (object, ics) = ctx.find(&uid).await.unwrap();
+    let answered = ics.replace(
+        "PARTSTAT=NEEDS-ACTION:mailto:bob",
+        "PARTSTAT=ACCEPTED:mailto:bob",
+    );
+    put(a, &cookie, &object, &answered).await;
+    let change = |attendees: Value| json!({"calendar_id": "ann/home", "uid": uid, "current_title": "Party", "attendees": attendees});
+    let list = json!(["bob@example.net", "dan@example.net"]);
+    ok(a, "ann", "event_update", change(list)).await;
+    let stored = ctx.stored(&uid).await;
+    assert!(stored.contains("PARTSTAT=ACCEPTED:mailto:bob"), "{stored}");
+    assert!(stored.contains("mailto:dan@example.net"), "{stored}");
+    assert!(!stored.contains("cyd@"), "{stored}");
+    assert_eq!(stored.matches("ORGANIZER").count(), 1, "{stored}");
+    assert_eq!(ctx.sent().len(), 0);
+
+    ok(
+        a,
+        "ann",
+        "invitation_send",
+        json!({"calendar_id": "ann/home", "uid": uid, "kind": "invitation", "title": "Party",
+               "start": "2035-06-12T20:00:00+02:00", "end": "2035-06-12T22:00:00+02:00",
+               "recipients": ["bob@example.net", "dan@example.net"]}),
+    )
+    .await;
+    assert_eq!(ctx.sent().len(), 1);
+    assert_eq!(ctx.sent()[0]["method"], "REQUEST");
+
+    ok(a, "ann", "event_update", change(json!([]))).await;
+    let stored = ctx.stored(&uid).await;
+    assert!(
+        !stored.contains("ATTENDEE") && !stored.contains("ORGANIZER"),
+        "{stored}"
+    );
+    assert_eq!(ctx.sent().len(), 1);
+
+    // Someone else's event keeps its guests.
+    put(a, &cookie, "theirs", &LUNCH.replace("lunch-1", "theirs")).await;
+    let refused = call(
+        a,
+        "ann",
+        "event_update",
+        json!({"calendar_id": "ann/home", "uid": "theirs", "current_title": "Lunch",
+               "attendees": ["dan@example.net"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("does not organize"), "{refused}");
 }
 
 const DINNER_REF: &str = "Dinner, at home";

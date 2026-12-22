@@ -207,7 +207,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "event_create",
                 "Create an event",
-                "Creates an event. Timed events take RFC 3339 `start` and `end`; all-day events set `all_day` and take dates (YYYY-MM-DD), `end` being the last day (default `start`). `rrule` is an iCalendar RRULE such as FREQ=WEEKLY;BYDAY=MO.",
+                "Creates an event. Timed events take RFC 3339 `start` and `end`; all-day events set `all_day` and take dates (YYYY-MM-DD), `end` being the last day (default `start`). `rrule` is an iCalendar RRULE such as FREQ=WEEKLY;BYDAY=MO. With `attendees`, the user is the organizer. Nothing is mailed to them.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -219,6 +219,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                         "location": {"type": "string", "maxLength": MAX_TITLE},
                         "description": {"type": "string", "maxLength": MAX_TEXT},
                         "rrule": {"type": "string", "maxLength": MAX_RRULE},
+                        "attendees": attendees_schema("Email addresses of the guests, without the user's own"),
                     },
                     "required": ["calendar_id", "title", "start"],
                     "additionalProperties": false,
@@ -228,7 +229,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "event_update",
                 "Update an event",
-                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. Single occurrences cannot be edited.",
+                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. `attendees` replaces the guest list of an event the user organizes. Nothing is mailed: added or removed guests are not told. Single occurrences cannot be edited.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -242,6 +243,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                         "end": {"type": "string", "maxLength": MAX_TIME},
                         "location": {"type": "string", "maxLength": MAX_TITLE},
                         "description": {"type": "string", "maxLength": MAX_TEXT},
+                        "attendees": attendees_schema("The whole new guest list, without the user's own address; empty removes every guest"),
                     },
                     "required": ["calendar_id", "uid", "current_title", "edited_occurrences"],
                     "additionalProperties": false,
@@ -424,6 +426,15 @@ fn ids_schema(description: &str) -> Value {
     json!({"type": "array", "items": id_schema(), "maxItems": MAX_IDS, "description": description})
 }
 
+fn attendees_schema(description: &str) -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "string", "maxLength": 254},
+        "maxItems": invitations::MAX_RECIPIENTS,
+        "description": description,
+    })
+}
+
 fn limit_schema() -> Value {
     json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT})
 }
@@ -510,6 +521,8 @@ struct EventCreateArgs {
     location: Option<String>,
     description: Option<String>,
     rrule: Option<String>,
+    #[serde(default)]
+    attendees: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,6 +539,7 @@ struct EventUpdateArgs {
     end: Option<String>,
     location: Option<String>,
     description: Option<String>,
+    attendees: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1316,6 +1330,65 @@ impl When {
     }
 }
 
+fn attendee_line(address: &str) -> ContentLine {
+    line_with(
+        "ATTENDEE",
+        "PARTSTAT",
+        "NEEDS-ACTION",
+        format!("mailto:{address}"),
+    )
+}
+
+fn organizer_line(address: &str) -> ContentLine {
+    line("ORGANIZER", format!("mailto:{address}"))
+}
+
+/// The ATTENDEE and ORGANIZER lines to add so the guests of `event` (its own lines) become
+/// `guests`, and whether the organizer line goes. Guests who stay keep their answer.
+fn guest_lines(
+    event: &[ContentLine],
+    guests: &[String],
+    me: &str,
+) -> Result<(Vec<ContentLine>, bool), ToolError> {
+    let mut depth = 0usize;
+    let mut organized = false;
+    let mut current = Vec::new();
+    for l in event {
+        match l.name.to_ascii_uppercase().as_str() {
+            "BEGIN" => depth += 1,
+            "END" => depth = depth.saturating_sub(1),
+            "ORGANIZER" if depth == 0 => {
+                if invitations::address(l).as_deref() != Some(me) {
+                    return Err(invalid(
+                        "the user does not organize this event, so its guests cannot be changed",
+                    ));
+                }
+                organized = true;
+            }
+            "ATTENDEE" if depth == 0 => current.push((invitations::address(l), l)),
+            _ => {}
+        }
+    }
+    if guests.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    let mut lines: Vec<ContentLine> = current
+        .iter()
+        .filter(|(a, _)| a.as_ref().is_some_and(|a| a == me || guests.contains(a)))
+        .map(|(_, l)| (*l).clone())
+        .collect();
+    lines.extend(
+        guests
+            .iter()
+            .filter(|g| !current.iter().any(|(a, _)| a.as_ref() == Some(*g)))
+            .map(|g| attendee_line(g)),
+    );
+    if !organized {
+        lines.push(organizer_line(me));
+    }
+    Ok((lines, false))
+}
+
 fn import_event(ics: &str) -> Result<CalendarObject, ToolError> {
     let object = CalendarObject::import(ics, Some(ParserOptions { rfc7809: true }))
         .map_err(|e| invalid(format!("invalid event: {e}")))?;
@@ -1364,6 +1437,17 @@ fn master_block(lines: &[ContentLine]) -> Option<((usize, usize), usize)> {
 }
 
 impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
+    /// The user's mail address, their name as organizer, which no guest list holds.
+    async fn organizer_address(&self, user: i64, guests: &[String]) -> Result<String, ToolError> {
+        let me = self.own_address(user).await?;
+        if guests.contains(&me) {
+            return Err(invalid(format!(
+                "leave the user's own address, {me}, out of attendees"
+            )));
+        }
+        Ok(me)
+    }
+
     async fn principal(&self, caller: &McpCaller) -> Result<Principal, ToolError> {
         self.penates
             .principal(&caller.user)
@@ -1838,6 +1922,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .map(|d| text(d, "description", MAX_TEXT, true))
             .transpose()?;
         let rrule = a.rrule.as_deref().map(rrule_arg).transpose()?;
+        let guests = invitations::guest_addresses(&a.attendees)?;
         let p = self.principal(caller).await?;
         let cal = self.writable_calendar(&p, &a.calendar_id).await?;
         let uid = uuid::Uuid::new_v4().to_string();
@@ -1862,6 +1947,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         }
         if let Some(rrule) = rrule {
             lines.push(line("RRULE", rrule));
+        }
+        if !guests.is_empty() {
+            let me = self.organizer_address(caller.user.id, &guests).await?;
+            lines.push(organizer_line(&me));
+            lines.extend(guests.iter().map(|g| attendee_line(g)));
         }
         lines.push(line("END", "VEVENT".into()));
         lines.push(line("END", "VCALENDAR".into()));
@@ -1913,6 +2003,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .as_deref()
             .map(|d| text(d, "description", MAX_TEXT, true))
             .transpose()?;
+        let guests = a
+            .attendees
+            .as_deref()
+            .map(invitations::guest_addresses)
+            .transpose()?;
         let p = self.principal(caller).await?;
         let cal = self.writable_calendar(&p, &a.calendar_id).await?;
         let (object_id, object) = self.find_event(&cal, uid).await?;
@@ -1953,7 +2048,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         } else {
             None
         };
-        if title.is_none() && location.is_none() && description.is_none() && when.is_none() {
+        if title.is_none()
+            && location.is_none()
+            && description.is_none()
+            && when.is_none()
+            && guests.is_none()
+        {
             return Err(invalid("nothing to change"));
         }
         let lines = parse_lines(object.get_ics());
@@ -1964,6 +2064,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             return Err(invalid(
                 "this recurring event has edited or removed occurrences, so it cannot be moved here",
             ));
+        }
+        let mut no_organizer = false;
+        let mut new_guests = Vec::new();
+        if let Some(guests) = &guests {
+            if overrides > 0 {
+                return Err(invalid(
+                    "this recurring event has edited occurrences, so its guests cannot be changed here",
+                ));
+            }
+            let me = self.organizer_address(caller.user.id, guests).await?;
+            (new_guests, no_organizer) = guest_lines(&lines[begin + 1..end], guests, &me)?;
         }
         let sequence = lines[begin..end]
             .iter()
@@ -1987,6 +2098,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             };
             when.lines(tz, &mut added);
         }
+        added.append(&mut new_guests);
         let now = stamp();
         added.push(line("DTSTAMP", now.clone()));
         added.push(line("LAST-MODIFIED", now));
@@ -1996,6 +2108,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             "LOCATION" => location.is_some(),
             "DESCRIPTION" => description.is_some(),
             "DTSTART" | "DTEND" | "DURATION" => when.is_some(),
+            "ATTENDEE" => guests.is_some(),
+            "ORGANIZER" => no_organizer,
             "DTSTAMP" | "LAST-MODIFIED" | "SEQUENCE" => true,
             _ => false,
         };
