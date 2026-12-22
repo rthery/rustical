@@ -14,9 +14,9 @@ use super::{
     AddressbookStore, AuthenticationProvider, Calendar, CalendarInnerData, CalendarObject,
     CalendarObjectType, CalendarReadStore, CalendarWriteStore, ContentLine, ContentLineParser,
     Deserialize, IcalEvent, MAX_TITLE, McpCaller, PRODID, Principal, Span, TimeDelta, ToolError,
-    ToolOutput, Tools, Utc, Value, args, calendar_id, date_arg, generate, holds_events, id_arg,
-    import_event, invalid, is_recurring, json, line, parse_lines, span, span_fields, stamp,
-    store_err, unescape, value_tz,
+    ToolOutput, Tools, Utc, Value, args, calendar_id, check_edited, date_arg, edited, generate,
+    holds_events, id_arg, import_event, invalid, is_recurring, json, line, parse_lines, span,
+    span_fields, stamp, store_err, unescape, value_tz,
 };
 
 const NUNTIUM: &str = "nuntium";
@@ -29,6 +29,8 @@ const MAX_LINES: usize = 5000;
 const MAX_EVENTS: usize = 50;
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
+/// Next to it: the times that answer was for.
+const APPLIED_TIMES: &str = "X-PENATES-TIMES";
 /// On a stored invitation: the address that mailed it, the only one besides the
 /// organizer's that can change or cancel it (calendar services mail for their users).
 const SENDER: &str = "X-PENATES-SENDER";
@@ -124,6 +126,9 @@ struct Received {
     from: String,
     method: Method,
     ics: String,
+    /// The provider checked that the mail comes from the domain of `from`.
+    #[serde(default)]
+    from_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -166,6 +171,8 @@ struct SendArgs {
     description: String,
     #[serde(default)]
     repeats: bool,
+    #[serde(default)]
+    edited_occurrences: usize,
     recipients: Vec<String>,
 }
 
@@ -188,12 +195,14 @@ struct RespondArgs {
     location: String,
     #[serde(default)]
     repeats: bool,
+    #[serde(default)]
+    edited_occurrences: usize,
     organizer: String,
     sent_by: String,
 }
 
 /// One VEVENT: its own lines, and its alarms whole.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Event {
     lines: Vec<ContentLine>,
     alarms: Vec<ContentLine>,
@@ -232,6 +241,46 @@ impl Event {
         self.all("RECURRENCE-ID").next().is_some()
     }
 
+    /// Whether both are the series, or the same date of it.
+    fn same_date(&self, other: &Self) -> bool {
+        self.value("RECURRENCE-ID") == other.value("RECURRENCE-ID")
+    }
+
+    fn version(&self) -> (u32, &str) {
+        (self.sequence(), self.value("DTSTAMP").unwrap_or_default())
+    }
+
+    /// A short mark of when the event is.
+    fn times_mark(&self) -> String {
+        let lines: Vec<ContentLine> = ["DTSTART", "DTEND", "DURATION", "RRULE"]
+            .iter()
+            .flat_map(|name| self.all(name))
+            .cloned()
+            .collect();
+        let mut mark = penates_core::b64url(&penates_core::sha256(generate(&lines)));
+        mark.truncate(16);
+        mark
+    }
+
+    /// Guests who answered for other times have to answer again.
+    fn ask_again(&mut self) {
+        let mark = self.times_mark();
+        for l in self.lines.iter_mut().filter(|l| l.name == "ATTENDEE") {
+            let old = l.params.get_param(APPLIED_TIMES).is_some_and(|m| m != mark);
+            if old {
+                l.params
+                    .replace_param("PARTSTAT".into(), "NEEDS-ACTION".into());
+                l.params.remove(APPLIED_TIMES);
+            }
+        }
+    }
+
+    fn open_for(&self, me: &str) -> bool {
+        self.all("ATTENDEE")
+            .filter(|l| address(l).as_deref() == Some(me))
+            .all(needs_action)
+    }
+
     fn cancelled(&self) -> bool {
         self.value("STATUS")
             .is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"))
@@ -239,7 +288,7 @@ impl Event {
 }
 
 /// An iCalendar object taken apart.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Parsed {
     methods: Vec<String>,
     /// VTIMEZONE blocks by TZID.
@@ -516,6 +565,7 @@ struct Shown<'a> {
     end: &'a str,
     location: &'a str,
     repeats: bool,
+    edited_occurrences: usize,
 }
 
 fn same_time(a: &str, b: &str) -> bool {
@@ -541,6 +591,7 @@ impl Shown<'_> {
         let (_, start, end, _) = times(master, cal_tz);
         let location = event.value("LOCATION").map_or_default(short);
         let repeats = is_recurring(master, overrides);
+        check_edited(self.edited_occurrences, edited(master, overrides.len()))?;
         if title(event).trim() == self.title.trim()
             && location.trim() == self.location.trim()
             && same_time(&start, self.start.trim())
@@ -605,12 +656,30 @@ impl Request {
     fn occurrences_only(&self) -> bool {
         self.calendar.events.iter().all(Event::is_occurrence)
     }
+
+    /// The dates it changes when it comes without its series, empty with it.
+    fn only_dates(&self) -> Vec<String> {
+        if !self.occurrences_only() {
+            return Vec::new();
+        }
+        let dates = self.calendar.events.iter();
+        let mut dates: Vec<String> = dates
+            .filter_map(|e| e.value("RECURRENCE-ID"))
+            .map(str::to_owned)
+            .collect();
+        dates.sort_unstable();
+        dates
+    }
 }
+
+/// What an invitation is about: event, organizer, sender and single dates.
+type Topic = (String, String, String, Vec<String>);
 
 /// An event of the user's own calendars.
 struct Stored {
     cal: Calendar,
     object_id: String,
+    ics: String,
     calendar: Parsed,
 }
 
@@ -630,19 +699,34 @@ impl Stored {
                 || self.calendar.master().and_then(|e| e.value(SENDER)) == Some(sender))
     }
 
-    fn stamp(&self) -> &str {
-        self.calendar
-            .master()
-            .and_then(|e| e.value("DTSTAMP"))
-            .unwrap_or_default()
+    /// The user's copy of `event`: of the series, or of one date of it.
+    fn copy_of(&self, event: &Event) -> Option<&Event> {
+        self.calendar.events.iter().find(|e| e.same_date(event))
     }
 
-    fn partstat_open(&self, me: &str) -> bool {
-        self.calendar.master().is_none_or(|e| {
-            e.all("ATTENDEE")
-                .filter(|l| address(l).as_deref() == Some(me))
-                .all(needs_action)
-        })
+    /// Whether the user has a later version of what `request` is about.
+    fn is_past(&self, request: &Request) -> bool {
+        let series = self.calendar.master();
+        if request.occurrences_only() {
+            return request.calendar.events.iter().any(|e| {
+                let copy = self.copy_of(e).or(series);
+                copy.is_some_and(|c| c.sequence() > e.sequence())
+            });
+        }
+        series.is_some_and(|e| e.sequence() > request.sequence)
+    }
+
+    /// Whether the user answered `request`, or a later version of it.
+    fn answered(&self, request: &Request, me: &str) -> bool {
+        if request.occurrences_only() {
+            return request.calendar.events.iter().all(|e| {
+                self.copy_of(e)
+                    .is_some_and(|c| c.version() >= e.version() && !c.open_for(me))
+            });
+        }
+        self.calendar
+            .master()
+            .is_some_and(|e| e.version() >= request.version() && !e.open_for(me))
     }
 
     fn sequence(&self) -> u32 {
@@ -673,6 +757,7 @@ fn apply_reply(stored: &mut Parsed, reply: &Event, who: &str, me: &str) -> Appli
         return Applied::Unknown;
     }
     let outdated = reply.sequence() < event.sequence();
+    let mark = event.times_mark();
     let answer = reply
         .one("ATTENDEE")
         .and_then(|l| l.params.get_param("PARTSTAT"))
@@ -700,6 +785,7 @@ fn apply_reply(stored: &mut Parsed, reply: &Event, who: &str, me: &str) -> Appli
         return Applied::Outdated;
     }
     l.params.replace_param(APPLIED.into(), when.to_owned());
+    l.params.replace_param(APPLIED_TIMES.into(), mark);
     l.params.replace_param("PARTSTAT".into(), answer);
     Applied::Changed
 }
@@ -844,6 +930,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     Stored {
                         cal: cal.clone(),
                         object_id,
+                        ics: object.get_ics().to_owned(),
                         calendar,
                     },
                 );
@@ -895,7 +982,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
         let (object, deleted) = self.event_or_deleted(&cal, uid).await?;
-        let calendar = Parsed::read_own(object.get_ics())
+        let mut calendar = Parsed::read_own(object.get_ics())
             .ok_or_else(|| invalid("this event cannot be read"))?;
         let master = calendar.master().ok_or(ToolError::NotFound)?;
         let me = self.own_address(caller.user.id).await?;
@@ -925,6 +1012,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             end: &a.end,
             location: &a.location,
             repeats: a.repeats,
+            edited_occurrences: a.edited_occurrences,
         }
         .check(master, &object, cal.get_timezone())?;
         let description = master.value("DESCRIPTION").map_or_default(unescape);
@@ -940,6 +1028,15 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             return Err(invalid(format!("{stranger} is not a guest of this event")));
         }
         let now = stamp();
+        match kind {
+            Kind::Invitation => calendar.events.iter_mut().for_each(Event::ask_again),
+            Kind::Cancellation => {
+                for e in &mut calendar.events {
+                    let next = e.sequence().saturating_add(1);
+                    set(&mut e.lines, "SEQUENCE", next.to_string());
+                }
+            }
+        }
         let events = calendar
             .events
             .iter()
@@ -948,8 +1045,6 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 set(&mut lines, "DTSTAMP", now.clone());
                 if kind == Kind::Cancellation {
                     set(&mut lines, "STATUS", "CANCELLED".into());
-                    let next = e.sequence().saturating_add(1);
-                    set(&mut lines, "SEQUENCE", next.to_string());
                 }
                 for l in &mut lines {
                     if l.name == "ATTENDEE" && needs_action(l) && address(l).as_ref() != Some(&me) {
@@ -970,6 +1065,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             recipients: &recipients,
         };
         let sent = self.send_itip(caller.user.id, &message).await?;
+        // The guests' calendars compare the next mail with this one.
+        if let Err(e) = self.save_sent(&cal, uid, &object, deleted, &calendar).await {
+            tracing::warn!(error = ?e, user = caller.user.id, "sent event not updated");
+        }
         tracing::info!(
             user = caller.user.id,
             method = method.name(),
@@ -983,6 +1082,41 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             }),
             Sent::Uncertain(note) => json!({"sent": "unknown", "note": note}),
         }))
+    }
+
+    /// Keeps what was sent of `calendar` in the event: sequences and statuses.
+    async fn save_sent(
+        &self,
+        cal: &Calendar,
+        uid: &str,
+        object: &CalendarObject,
+        deleted: bool,
+        calendar: &Parsed,
+    ) -> Result<(), ToolError> {
+        let old = object.get_ics();
+        let Some(lines) = with_answers(old, calendar).map(|l| with_sequences(l, calendar)) else {
+            return Ok(());
+        };
+        let new = generate(&lines);
+        if new == generate(&parse_lines(old)) {
+            return Ok(());
+        }
+        let object_id = if deleted {
+            uid.to_owned()
+        } else {
+            self.find_event(cal, uid).await?.0
+        };
+        self.cal
+            .replace_object(
+                &cal.principal,
+                &cal.id,
+                &object_id,
+                import_event(&new)?,
+                old,
+                deleted,
+            )
+            .await
+            .map_err(store_err)
     }
 
     /// Applies the answers in `received` to the user's own events, oldest first.
@@ -1005,17 +1139,22 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 continue;
             };
             for answer in &reply.events {
-                // Weak, since a sender can be forged, but an honest reply always passes.
                 let who = answer.one("ATTENDEE").and_then(address);
                 let Some(who) = who.filter(|w| plain_address(&r.from).as_ref() == Some(w)) else {
                     continue;
                 };
-                let applied = apply_reply(&mut event.calendar, answer, &who, me);
+                // Anyone can write a guest's address as the sender: such an answer is
+                // tried on a copy, and only named.
+                let applied = if r.from_verified {
+                    apply_reply(&mut event.calendar, answer, &who, me)
+                } else {
+                    apply_reply(&mut event.calendar.clone(), answer, &who, me)
+                };
                 if !matches!(applied, Applied::Changed | Applied::Outdated) {
                     continue;
                 }
-                if matches!(applied, Applied::Changed) && !changed.iter().any(|u| u == reply.uid())
-                {
+                let done = r.from_verified && matches!(applied, Applied::Changed);
+                if done && !changed.iter().any(|u| u == reply.uid()) {
                     changed.push(reply.uid().to_owned());
                 }
                 out.push(json!({
@@ -1024,7 +1163,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     "title": event.calendar.master().map(title),
                     "attendee": who,
                     "answer": answer.one("ATTENDEE").and_then(|l| l.params.get_param("PARTSTAT")).map(str::to_ascii_lowercase),
-                    "applied": matches!(applied, Applied::Changed),
+                    "applied": done,
+                    "verified": r.from_verified,
                 }));
             }
         }
@@ -1049,15 +1189,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         let updated = import_event(&generate(&lines))?;
         self.cal
-            .put_object(
+            .replace_object(
                 &event.cal.principal,
                 &event.cal.id,
                 &event.object_id,
                 updated,
-                true,
+                object.get_ics(),
+                false,
             )
             .await
-            .map_err(store_err)
+            // The next listing applies them.
+            .or_else(|e| match e {
+                rustical_store::Error::Changed => Ok(()),
+                e => Err(store_err(e)),
+            })
     }
 
     pub(super) async fn invitations_list(
@@ -1087,10 +1232,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let mut unreadable = 0;
         // The latest version of each invitation, by event, organizer and sender: a forged
         // mail does not hide the real one.
-        let mut open: BTreeMap<(String, String, String, bool), (&Received, Request)> =
-            BTreeMap::new();
+        let mut open: BTreeMap<Topic, (&Received, Request)> = BTreeMap::new();
         let mut cancelled = Vec::new();
-        let mut cancels: HashMap<(&str, String, String), u32> = HashMap::new();
         for (r, calendar) in received.iter().zip(&calendars) {
             match r.method {
                 Method::Reply => {}
@@ -1103,7 +1246,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                         request.calendar.uid().to_owned(),
                         request.organizer.clone(),
                         request.sender.clone(),
-                        request.occurrences_only(),
+                        request.only_dates(),
                     );
                     if open
                         .get(&key)
@@ -1126,21 +1269,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     {
                         cancelled.push(entry);
                     }
-                    if c.events.iter().any(|e| !e.is_occurrence()) {
-                        let sequence = c.master().map_or(0, Event::sequence);
-                        let latest = cancels.entry((c.uid(), organizer, sender)).or_default();
-                        *latest = sequence.max(*latest);
-                    }
                 }
             }
         }
         let mut listed: Vec<(chrono::DateTime<Utc>, Value)> = open
             .iter()
-            .filter(|((uid, by, from, _), (_, request))| {
-                cancels
-                    .get(&(uid.as_str(), by.clone(), from.clone()))
-                    .is_none_or(|sequence| *sequence < request.sequence)
-            })
+            .filter(|(_, (_, request))| !cancelled_since(&received, request))
             .filter_map(|((uid, ..), (r, request))| {
                 open_entry(r, request, stored.get(uid), taken.contains(uid), &me)
             })
@@ -1177,7 +1311,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     request.sender
                 )));
             }
-            if s.sequence() > request.sequence {
+            if s.is_past(request) {
                 return Err(invalid(
                     "this invitation is outdated: the calendar has a later version",
                 ));
@@ -1213,6 +1347,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             })
             .await?;
         if let Some((id, ics)) = trashed {
+            if request.occurrences_only() {
+                return Err(invalid(
+                    "the series is in the trash: the user has to restore it first",
+                ));
+            }
             let copy = Parsed::read_own(&ics).and_then(|c| c.organizer());
             if copy.as_ref() != Some(&request.organizer) {
                 return Err(invalid("the trash has something else with the same id"));
@@ -1234,10 +1373,21 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     ) -> Result<(), ToolError> {
         let stored = self.replaced(p, request).await?;
         let object = import_event(&answered(request, stored.as_ref(), me, answer))?;
-        let (cal, (object_id, overwrite)) = match &stored {
-            Some(s) => (&s.cal, (s.object_id.clone(), true)),
-            None => (cal, self.new_object_id(cal, request).await?),
-        };
+        if let Some(s) = &stored {
+            return self
+                .cal
+                .replace_object(
+                    &s.cal.principal,
+                    &s.cal.id,
+                    &s.object_id,
+                    object,
+                    &s.ics,
+                    false,
+                )
+                .await
+                .map_err(store_err);
+        }
+        let (object_id, overwrite) = self.new_object_id(cal, request).await?;
         self.cal
             .put_object(&cal.principal, &cal.id, &object_id, object, overwrite)
             .await
@@ -1266,11 +1416,6 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .ok_or(ToolError::NotFound)?;
         let request = Request::read(mail, &me)
             .ok_or_else(|| invalid("this is not an invitation to the user"))?;
-        if request.occurrences_only() {
-            return Err(invalid(
-                "changes to single occurrences cannot be answered here",
-            ));
-        }
         let uid = request.calendar.uid();
         let later = received
             .iter()
@@ -1280,7 +1425,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 o.calendar.uid() == uid
                     && o.organizer == request.organizer
                     && o.sender == request.sender
-                    && !o.occurrences_only()
+                    && o.only_dates() == request.only_dates()
                     && o.version() > request.version()
             });
         if later {
@@ -1288,7 +1433,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 "this invitation is outdated: answer the later one of invitations_list",
             ));
         }
-        if cancelled(&received, &request) {
+        if cancelled_since(&received, &request) {
             return Err(invalid("the organizer cancelled this event"));
         }
         let stored = self.replaced(&p, &request).await?;
@@ -1305,6 +1450,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             end: &a.end,
             location: &a.location,
             repeats: a.repeats,
+            edited_occurrences: a.edited_occurrences,
         }
         .check(master, &request.object, shown_tz)?;
         if plain_address(&a.sent_by).as_ref() != Some(&request.sender) {
@@ -1329,7 +1475,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         // Sent first: after a refusal the invitation is still open.
         let sent = self.send_itip(user, &message).await?;
-        if let Err(e) = self.store_answer(&p, cal, &request, &me, a.answer).await {
+        let mut done = self.store_answer(&p, cal, &request, &me, a.answer).await;
+        if done.is_err() {
+            // A phone may have saved the event at that very moment.
+            done = self.store_answer(&p, cal, &request, &me, a.answer).await;
+        }
+        if let Err(e) = done {
             tracing::error!(error = ?e, user, "invitation answered but not stored");
             return Ok(ToolOutput::json(json!({
                 "sent": if matches!(sent, Sent::Yes(_)) { json!(true) } else { json!("unknown") },
@@ -1355,20 +1506,31 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     }
 }
 
-/// Whether the sender of `request` cancelled it since.
-fn cancelled(received: &[Received], request: &Request) -> bool {
-    received
+/// Whether the sender of `request` cancelled it since: the series, or all its dates.
+fn cancelled_since(received: &[Received], request: &Request) -> bool {
+    let cancels: Vec<Parsed> = received
         .iter()
         .filter(|r| {
             r.method == Method::Cancel && plain_address(&r.from).as_ref() == Some(&request.sender)
         })
         .filter_map(|r| Parsed::read(&r.ics))
-        .any(|c| {
-            c.uid() == request.calendar.uid()
+        .filter(|c| {
+            c.methods == ["CANCEL"]
+                && c.uid() == request.calendar.uid()
                 && c.organizer().as_ref() == Some(&request.organizer)
-                && c.master()
-                    .is_some_and(|e| !e.is_occurrence() && e.sequence() >= request.sequence)
         })
+        .collect();
+    let ended = |e: &Event| {
+        cancels
+            .iter()
+            .flat_map(|c| &c.events)
+            .any(|c| (!c.is_occurrence() || c.same_date(e)) && c.sequence() >= e.sequence())
+    };
+    if request.occurrences_only() {
+        request.calendar.events.iter().all(ended)
+    } else {
+        request.calendar.master().is_some_and(ended)
+    }
 }
 
 /// A cancellation of an event the user has, `None` when it changes nothing.
@@ -1413,9 +1575,7 @@ fn open_entry(
     me: &str,
 ) -> Option<(chrono::DateTime<Utc>, Value)> {
     let foreign = taken || known.is_some_and(|s| !s.trusts(&request.organizer, &request.sender));
-    if known.is_some_and(|s| {
-        !foreign && (s.sequence(), s.stamp()) >= request.version() && !s.partstat_open(me)
-    }) {
+    if known.is_some_and(|s| !foreign && s.answered(request, me)) {
         return None;
     }
     let (master, overrides) = typed(&request.object)?;
@@ -1445,7 +1605,10 @@ fn open_entry(
             "sent_by": request.sender,
             "guests": event.all("ATTENDEE").count(),
             "changes_event_in": known.filter(|_| !foreign).map(|s| calendar_id(&s.cal)),
-            "answerable": !foreign && !request.occurrences_only(),
+            "edited_occurrences": edited(master, overrides.len()),
+            "only_dates": request.only_dates(),
+            "verified": received.from_verified,
+            "answerable": !foreign,
         }),
     ))
 }
@@ -1470,6 +1633,33 @@ fn with_answers(ics: &str, calendar: &Parsed) -> Option<Vec<ContentLine>> {
         }
     }
     new.next().is_none().then_some(lines)
+}
+
+/// `lines` with the SEQUENCE of each event of `calendar`, which has the same ones.
+fn with_sequences(lines: Vec<ContentLine>, calendar: &Parsed) -> Vec<ContentLine> {
+    let mut events = calendar.events.iter();
+    let mut out = Vec::with_capacity(lines.len() + calendar.events.len());
+    let mut depth = 0usize;
+    let mut inside = false;
+    for l in lines {
+        let name = l.name.to_ascii_uppercase();
+        if name == "END" {
+            inside &= depth != 2;
+            depth = depth.saturating_sub(1);
+        }
+        if inside && depth == 2 && name == "SEQUENCE" {
+            continue;
+        }
+        let begins = name == "BEGIN";
+        let event = begins && depth == 1 && l.value.trim().eq_ignore_ascii_case("VEVENT");
+        depth += usize::from(begins);
+        out.push(l);
+        if event {
+            inside = true;
+            out.extend(events.next().and_then(|e| e.one("SEQUENCE")).cloned());
+        }
+    }
+    out
 }
 
 /// The event to store: the invitation's own fields, the user's answer, and what the user
@@ -1515,7 +1705,15 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
         c.master().and_then(|e| e.value(name))
             == request.calendar.master().and_then(|e| e.value(name))
     };
-    if let Some(s) = stored
+    if request.occurrences_only() {
+        for copy in copies {
+            if !request.calendar.events.iter().any(|e| e.same_date(copy)) {
+                let mut lines = copy.lines.clone();
+                lines.extend(copy.alarms.iter().cloned());
+                events.push(lines);
+            }
+        }
+    } else if let Some(s) = stored
         && same_series(&s.calendar, "DTSTART")
         && same_series(&s.calendar, "RRULE")
     {
@@ -1533,7 +1731,14 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
             }
         }
     }
-    request.calendar.build(None, events)
+    let mut calendar = Parsed {
+        zones: request.calendar.zones.clone(),
+        ..Parsed::default()
+    };
+    if let Some(s) = stored {
+        calendar.zones.extend(s.calendar.zones.iter().cloned());
+    }
+    calendar.build(None, events)
 }
 
 /// The REPLY to the organizer: the event's identity and the user's line only.
@@ -1543,7 +1748,7 @@ fn reply(request: &Request, me: &str, answer: Answer) -> String {
         .calendar
         .events
         .iter()
-        .filter(|e| !e.is_occurrence())
+        .filter(|e| request.occurrences_only() || !e.is_occurrence())
         .map(|e| {
             let mut lines: Vec<ContentLine> = shared(e)
                 .into_iter()
@@ -1551,6 +1756,7 @@ fn reply(request: &Request, me: &str, answer: Answer) -> String {
                     matches!(
                         l.name.as_str(),
                         "UID"
+                            | "RECURRENCE-ID"
                             | "DTSTART"
                             | "DTEND"
                             | "DURATION"

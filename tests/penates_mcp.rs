@@ -554,7 +554,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             a,
             "ann",
             "event_update",
-            json!({"calendar_id": "bob/private", "uid": bob_uid, "title": "x"})
+            json!({"calendar_id": "bob/private", "uid": bob_uid, "current_title": "x", "title": "x"})
         )
         .await,
         not_found
@@ -564,7 +564,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             a,
             "ann",
             "event_delete",
-            json!({"calendar_id": "bob/private", "uid": bob_uid})
+            json!({"calendar_id": "bob/private", "uid": bob_uid, "current_title": "x"})
         )
         .await,
         not_found
@@ -602,7 +602,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             a,
             "ann",
             "contact_update",
-            json!({"addressbook_id": "bob/contacts", "uid": bob_contact, "name": "Mallory"})
+            json!({"addressbook_id": "bob/contacts", "uid": bob_contact, "current_name": "x", "name": "Mallory"})
         )
         .await,
         not_found
@@ -780,7 +780,7 @@ async fn weekly_events_expand_in_the_range() {
     );
     // Single occurrences cannot be edited.
     assert!(
-        call(a, "ann", "event_update", json!({"calendar_id": "ann/home", "uid": uid, "recurrence_id": "2026-01-12T09:00:00Z", "title": "x"}))
+        call(a, "ann", "event_update", json!({"calendar_id": "ann/home", "uid": uid, "current_title": "x", "recurrence_id": "2026-01-12T09:00:00Z", "title": "x"}))
             .await
             .unwrap_err()
             .contains("single occurrence")
@@ -882,7 +882,7 @@ async fn event_writes_show_in_dav_sync() {
         a,
         "ann",
         "event_update",
-        json!({"calendar_id": "ann/home", "uid": uid, "start": "2026-01-21T14:00:00Z"}),
+        json!({"calendar_id": "ann/home", "uid": uid, "current_title": "Dentist", "start": "2026-01-21T14:00:00Z"}),
     )
     .await;
     assert_eq!(moved["start"], "2026-01-21T14:00:00Z");
@@ -913,7 +913,7 @@ async fn event_writes_show_in_dav_sync() {
         a,
         "ann",
         "event_delete",
-        json!({"calendar_id": "ann/home", "uid": uid}),
+        json!({"calendar_id": "ann/home", "uid": uid, "current_title": "Dentist"}),
     )
     .await;
     assert_eq!(deleted["deleted"], uid.as_str());
@@ -1036,7 +1036,7 @@ async fn contacts_create_search_get_update() {
         a,
         "ann",
         "contact_update",
-        json!({"addressbook_id": "ann/contacts", "uid": uid, "name": "Marie Skłodowska-Curie",
+        json!({"addressbook_id": "ann/contacts", "uid": uid, "current_name": "Marie Curie", "name": "Marie Skłodowska-Curie",
                "emails": ["marie@example.org", "msc@example.org"], "org": ""}),
     )
     .await;
@@ -1130,7 +1130,7 @@ impl Ctx {
         // Newest first, as Nuntium lists them.
         mail.inbox.insert(
             0,
-            json!({"id": id, "date": "2026-12-20T10:00:00Z", "from": from, "method": method, "ics": ics}),
+            json!({"id": id, "date": "2026-12-20T10:00:00Z", "from": from, "method": method, "ics": ics, "from_verified": true}),
         );
         id
     }
@@ -1147,7 +1147,7 @@ async fn an_invitation_leaves_only_from_the_tool() {
         a,
         "ann",
         "event_update",
-        json!({"calendar_id": "ann/home", "uid": "dinner-1", "location": "Terrace"}),
+        json!({"calendar_id": "ann/home", "uid": "dinner-1", "current_title": "Dinner, at home", "location": "Terrace"}),
     )
     .await;
     assert_eq!(ctx.sent().len(), 0);
@@ -1228,7 +1228,7 @@ async fn an_invitation_leaves_only_from_the_tool() {
         a,
         "ann",
         "event_delete",
-        json!({"calendar_id": "ann/home", "uid": "dinner-1"}),
+        json!({"calendar_id": "ann/home", "uid": "dinner-1", "current_title": "Dinner, at home"}),
     )
     .await;
     assert_eq!(ctx.sent().len(), 1);
@@ -1336,7 +1336,7 @@ async fn a_guests_answer_updates_their_status_once() {
     assert_eq!(listed["answers"][0]["answer"], "accepted");
     let after = ctx.stored("dinner-1").await;
     assert!(
-        after.contains("PARTSTAT=ACCEPTED;X-PENATES-REPLY=20260104T080000Z:mailto:Bob@example.net"),
+        after.contains("PARTSTAT=ACCEPTED;X-PENATES-REPLY=20260104T080000Z;X-PENATES-TIMES="),
         "{after}"
     );
     assert!(
@@ -1505,7 +1505,7 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
         a,
         "ann",
         "event_delete",
-        json!({"calendar_id": "ann/home", "uid": "lunch-1"}),
+        json!({"calendar_id": "ann/home", "uid": "lunch-1", "current_title": "Lunch"}),
     )
     .await;
     let again = ctx.receive(
@@ -1709,7 +1709,8 @@ async fn an_invitation_does_not_replace_the_trash() {
     let cookie = ctx.ann().await;
     let a = &ctx.app;
     put(a, &cookie, "phone-name", DINNER).await;
-    let gone = json!({"calendar_id": "ann/home", "uid": "dinner-1"});
+    let gone =
+        json!({"calendar_id": "ann/home", "uid": "dinner-1", "current_title": "Dinner, at home"});
     ok(a, "ann", "event_delete", gone).await;
     let id = ctx.receive(
         "bob@example.net",
@@ -1721,4 +1722,257 @@ async fn an_invitation_does_not_replace_the_trash() {
         .unwrap_err();
     assert!(refused.contains("the trash"), "{refused}");
     assert_eq!(ctx.sent().len(), 0);
+}
+
+const DINNER_REF: &str = "Dinner, at home";
+
+fn dinner(kind: &str, change: &Value) -> Value {
+    let mut args = json!({
+        "calendar_id": "ann/home", "uid": "dinner-1", "kind": kind,
+        "title": DINNER_REF, "start": DINNER_START, "end": "2035-06-12T22:00:00+02:00",
+        "location": "Kitchen", "recipients": ["bob@example.net"],
+    });
+    for (k, v) in change.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    args
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unverified_answer_changes_nothing() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let before = ctx.stored("dinner-1").await;
+    ctx.receive(
+        "bob@example.net",
+        "REPLY",
+        &answer("DECLINED", 2, "20260102T080000Z"),
+    );
+    // What an older Nuntium sends says nothing.
+    for old in [json!(false), Value::Null] {
+        {
+            let mut mail = ctx.mail.lock().unwrap();
+            let entry = mail.inbox[0].as_object_mut().unwrap();
+            entry.remove("from_verified");
+            if !old.is_null() {
+                entry.insert("from_verified".into(), old);
+            }
+        }
+        let listed = ok(a, "ann", "invitations_list", json!({})).await;
+        assert_eq!(listed["answers"][0]["attendee"], "bob@example.net");
+        assert_eq!(listed["answers"][0]["verified"], json!(false));
+        assert_eq!(listed["answers"][0]["applied"], json!(false));
+        assert_eq!(ctx.stored("dinner-1").await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_are_asked_again_after_a_move() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    ctx.receive(
+        "bob@example.net",
+        "REPLY",
+        &answer("ACCEPTED", 2, "20260102T080000Z"),
+    );
+    ok(a, "ann", "invitations_list", json!({})).await;
+    let update = |change: Value| {
+        let mut args =
+            json!({"calendar_id": "ann/home", "uid": "dinner-1", "current_title": DINNER_REF});
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    // Another place is no reason to ask again.
+    ok(
+        a,
+        "ann",
+        "event_update",
+        update(json!({"location": "Garden"})),
+    )
+    .await;
+    let args = dinner("invitation", &json!({"location": "Garden"}));
+    ok(a, "ann", "invitation_send", args).await;
+    let ics = ctx.sent()[0]["ics"].as_str().unwrap().replace("\r\n ", "");
+    assert!(ics.contains("PARTSTAT=ACCEPTED:mailto:Bob@"), "{ics}");
+    assert!(!ics.contains("X-PENATES"), "{ics}");
+
+    ok(
+        a,
+        "ann",
+        "event_update",
+        update(json!({"start": "2035-06-13T19:30:00+02:00"})),
+    )
+    .await;
+    let args = dinner(
+        "invitation",
+        &json!({"location": "Garden", "start": "2035-06-13T19:30:00+02:00", "end": "2035-06-13T22:00:00+02:00"}),
+    );
+    ok(a, "ann", "invitation_send", args).await;
+    let ics = ctx.sent()[1]["ics"].as_str().unwrap().replace("\r\n ", "");
+    assert!(
+        ics.contains("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:Bob@"),
+        "{ics}"
+    );
+    let stored = ctx.stored("dinner-1").await;
+    assert!(!stored.contains("X-PENATES-TIMES"), "{stored}");
+    // The old answer is still in the mailbox.
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["answers"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_sent_again_after_its_cancellation_is_the_later_one() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let id = ctx.find("dinner-1").await.unwrap().0;
+    let args = json!({"calendar_id": "ann/home", "uid": "dinner-1", "current_title": DINNER_REF});
+    ok(a, "ann", "event_delete", args).await;
+    let args = dinner("cancellation", &json!({}));
+    ok(a, "ann", "invitation_send", args).await;
+    assert!(ctx.find("dinner-1").await.is_none(), "still in the trash");
+    ctx.cal_store
+        .restore_object("ann", "home", &id)
+        .await
+        .unwrap();
+    let args = dinner("invitation", &json!({}));
+    ok(a, "ann", "invitation_send", args).await;
+    let sequence = |n: usize| {
+        let ics = ctx.sent()[n]["ics"].as_str().unwrap().to_owned();
+        let line = ics.lines().find_map(|l| l.strip_prefix("SEQUENCE:"));
+        line.unwrap().parse::<u32>().unwrap()
+    };
+    assert_eq!(sequence(0), 3);
+    assert_eq!(sequence(1), 3);
+    let stored = ctx.stored("dinner-1").await;
+    assert_eq!(stored.matches("SEQUENCE:").count(), 1, "{stored}");
+    assert!(stored.contains("buy wine"), "{stored}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_date_of_a_series_can_be_answered() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let series = LUNCH.replace("SEQUENCE:0", "SEQUENCE:0\r\nRRULE:FREQ=WEEKLY;COUNT=5");
+    let id = ctx.receive("bob@example.net", "REQUEST", &series);
+    let mut args = respond(&id, "accepted");
+    args["repeats"] = json!(true);
+    ok(a, "ann", "invitation_respond", args).await;
+    let (_, stored) = ctx.find("lunch-1").await.unwrap();
+    // Ann's own note on the series.
+    let noted = stored.replace("SUMMARY:Lunch", "SUMMARY:Lunch\r\nX-PRIVATE:mine");
+    let object = ctx.find("lunch-1").await.unwrap().0;
+    put(a, &cookie, &object, &noted).await;
+
+    let one = |day: &str, hour: &str| {
+        LUNCH
+            .replace("20350701T100000Z", &format!("2035{day}T{hour}0000Z"))
+            .replace("20350701T110000Z", &format!("2035{day}T{hour}3000Z"))
+            .replace(
+                "SEQUENCE:0",
+                &format!("SEQUENCE:1\r\nRECURRENCE-ID:2035{day}T100000Z"),
+            )
+            .replace("20260101T080000Z", "20260105T080000Z")
+    };
+    let first = ctx.receive("bob@example.net", "REQUEST", &one("0708", "14"));
+    ctx.receive("bob@example.net", "REQUEST", &one("0715", "15"));
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["open"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["open"][0]["only_dates"], json!(["20350708T100000Z"]));
+    assert_eq!(listed["open"][0]["answerable"], json!(true));
+    assert_eq!(listed["open"][0]["edited_occurrences"], 1);
+
+    let mut args = respond(&first, "declined");
+    args["start"] = json!("2035-07-08T14:00:00Z");
+    args["end"] = json!("2035-07-08T14:30:00Z");
+    args["repeats"] = listed["open"][0]["repeats"].clone();
+    let refused = call(a, "ann", "invitation_respond", args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("edited_occurrences must be 1"),
+        "{refused}"
+    );
+    args["edited_occurrences"] = json!(1);
+    ok(a, "ann", "invitation_respond", args).await;
+    let reply = ctx.sent()[1]["ics"].as_str().unwrap().to_owned();
+    assert!(reply.contains("RECURRENCE-ID:20350708T100000Z"), "{reply}");
+    assert!(reply.contains("PARTSTAT=DECLINED"), "{reply}");
+    assert!(!reply.contains("RRULE"), "{reply}");
+    let stored = ctx.stored("lunch-1").await;
+    for part in [
+        "RRULE:FREQ=WEEKLY;COUNT=5",
+        "X-PRIVATE:mine",
+        "PARTSTAT=ACCEPTED:mailto:ann@",
+        "PARTSTAT=DECLINED:mailto:ann@",
+        "DTSTART:20350708T140000Z",
+    ] {
+        assert!(stored.contains(part), "{part} missing in {stored}");
+    }
+    assert_eq!(stored.matches("BEGIN:VEVENT").count(), 2, "{stored}");
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["open"].as_array().unwrap().len(), 1, "{listed}");
+
+    // The number of changed dates is part of what the user approves.
+    let mut args = json!({"calendar_id": "ann/home", "uid": "lunch-1", "current_title": "Lunch"});
+    let refused = call(a, "ann", "event_delete", args.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("edited_occurrences must be 1"),
+        "{refused}"
+    );
+    args["current_title"] = json!("Dentist");
+    args["edited_occurrences"] = json!(1);
+    let refused = call(a, "ann", "event_delete", args.clone())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("current_title must be"), "{refused}");
+    args["current_title"] = json!("Lunch");
+    ok(a, "ann", "event_delete", args).await;
+
+    // Answering one date does not replace the deleted series.
+    let last = ctx.receive("bob@example.net", "REQUEST", &one("0722", "16"));
+    let mut args = respond(&last, "accepted");
+    args["start"] = json!("2035-07-22T16:00:00Z");
+    args["end"] = json!("2035-07-22T16:30:00Z");
+    args["edited_occurrences"] = json!(1);
+    let refused = call(a, "ann", "invitation_respond", args)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("in the trash"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_over_a_changed_event_is_refused() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let read = || ctx.cal_store.get_object("ann", "home", "dinner-1", true);
+    let old = read().await.unwrap();
+    put(a, &cookie, "dinner-1", &DINNER.replace("Kitchen", "Garden")).await;
+    let over = |old: String, deleted: bool| {
+        let new = old.replace("Kitchen", "Attic");
+        let object = rustical_ical::CalendarObject::import(&new, None).unwrap();
+        let store = Arc::clone(&ctx.cal_store);
+        async move {
+            store
+                .replace_object("ann", "home", "dinner-1", object, &old, deleted)
+                .await
+        }
+    };
+    let changed = |r| matches!(r, Err(rustical_store::Error::Changed));
+    assert!(changed(over(old.get_ics().to_owned(), false).await));
+    let now = read().await.unwrap().get_ics().to_owned();
+    assert!(changed(over(now.clone(), true).await));
+    assert!(over(now, false).await.is_ok());
 }
