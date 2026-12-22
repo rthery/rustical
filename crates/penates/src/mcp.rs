@@ -322,7 +322,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "invitation_send",
                 "Send an invitation",
-                "Mails an event of the user to its guests: `kind` invitation for a planned event (again after a change), cancellation for a deleted or cancelled one. The user must be its organizer. Title and start are those of event_get, recipients are guests of the event. Changing an event sends nothing by itself.",
+                "Mails an event of the user to its guests: `kind` invitation for a planned event (again after a change), cancellation for a deleted or cancelled one. The user must be its organizer. Title, start, end, location, description and repeats (has an rrule) are those of event_get, recipients are guests of the event. Changing an event sends nothing by itself.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -331,17 +331,21 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                         "kind": {"type": "string", "enum": ["invitation", "cancellation"]},
                         "title": {"type": "string", "maxLength": MAX_TITLE},
                         "start": {"type": "string", "maxLength": MAX_TIME},
+                        "end": {"type": "string", "maxLength": MAX_TIME},
+                        "location": {"type": "string", "maxLength": MAX_TEXT},
+                        "description": {"type": "string", "maxLength": MAX_TEXT},
+                        "repeats": {"type": "boolean"},
                         "recipients": {"type": "array", "items": {"type": "string", "maxLength": MAX_VALUE}, "minItems": 1, "maxItems": invitations::MAX_RECIPIENTS},
                     },
-                    "required": ["calendar_id", "uid", "kind", "title", "start", "recipients"],
+                    "required": ["calendar_id", "uid", "kind", "title", "start", "end", "recipients"],
                     "additionalProperties": false,
                 }),
-                "Mail the {kind} of {title}, {start}, to {recipients}",
+                "Mail the {kind} of {title}, {start} to {end}, to {recipients}",
             ) => invitation_send,
             write(
                 "invitation_respond",
                 "Answer an invitation",
-                "Answers an invitation of invitations_list: mails the answer to its organizer and stores the event in one of the user's own calendars. Title, start and organizer are those of the list.",
+                "Answers an invitation of invitations_list: mails the answer to its organizer and stores the event in one of the user's own calendars. Title, start, end, location, repeats, organizer and sent_by are those of the list. When sent_by is not the organizer, tell the user: it may be a calendar service, or a forgery.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -350,12 +354,16 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                         "answer": {"type": "string", "enum": ["accepted", "declined", "tentative"]},
                         "title": {"type": "string", "maxLength": MAX_TITLE},
                         "start": {"type": "string", "maxLength": MAX_TIME},
+                        "end": {"type": "string", "maxLength": MAX_TIME},
+                        "location": {"type": "string", "maxLength": MAX_TEXT},
+                        "repeats": {"type": "boolean"},
                         "organizer": {"type": "string", "maxLength": MAX_VALUE},
+                        "sent_by": {"type": "string", "maxLength": MAX_VALUE},
                     },
-                    "required": ["id", "calendar_id", "answer", "title", "start", "organizer"],
+                    "required": ["id", "calendar_id", "answer", "title", "start", "end", "organizer", "sent_by"],
                     "additionalProperties": false,
                 }),
-                "Answer {answer} to {organizer} for {title}, {start}",
+                "Answer {answer} to {organizer} for {title}, {start} to {end}, mailed by {sent_by}",
             ) => invitation_respond,
         ))
     }
@@ -1161,10 +1169,9 @@ impl ContactFields {
 
 fn rrule_arg(value: &str) -> Result<String, ToolError> {
     let value = value.trim();
-    let value = if value.len() >= 6 && value[..6].eq_ignore_ascii_case("RRULE:") {
-        &value[6..]
-    } else {
-        value
+    let value = match value.split_at_checked(6) {
+        Some((name, rule)) if name.eq_ignore_ascii_case("RRULE:") => rule,
+        _ => value,
     };
     if value.is_empty()
         || value.len() > MAX_RRULE
@@ -1175,6 +1182,9 @@ fn rrule_arg(value: &str) -> Result<String, ToolError> {
         return Err(invalid(
             "rrule must be an iCalendar RRULE such as FREQ=WEEKLY;BYDAY=MO",
         ));
+    }
+    if rustical_ical::repeats_too_often(&format!("RRULE:{value}")) {
+        return Err(invalid("an event repeats every hour at most"));
     }
     Ok(value.to_ascii_uppercase())
 }

@@ -74,6 +74,8 @@ impl<DP: SubscriptionStore> DavPushService<DP> {
     ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            // The allowed servers are those of the subscription, not of a redirect.
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(10))
             .build()?;

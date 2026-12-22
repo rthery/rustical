@@ -25,7 +25,27 @@ pub trait XmlDocument: XmlDeserialize {
 
     #[inline]
     fn parse_str(s: &str) -> Result<Self, XmlError> {
+        check_depth(s)?;
         Self::parse_reader(s.as_bytes())
+    }
+}
+
+/// Deserialising recurses on nested filters: a deep body would overflow the stack.
+const MAX_DEPTH: usize = 64;
+
+fn check_depth(s: &str) -> Result<(), XmlError> {
+    let mut reader = quick_xml::Reader::from_str(s);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event()? {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return Ok(()),
+            _ => {}
+        }
+        if depth > MAX_DEPTH {
+            return Err(XmlError::UnsupportedEvent("too many nested elements"));
+        }
     }
 }
 

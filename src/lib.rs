@@ -150,7 +150,11 @@ pub async fn cmd_serve(
         get_data_stores(!args.no_migrations, &config.data_store).await?;
     let penates = start_penates(&config, principal_store.clone()).await?;
 
-    if config.dav_push.enabled {
+    // Clients choose the URLs, and could aim at services of this machine: in Penates mode
+    // push needs a list of allowed servers.
+    let dav_push = config.dav_push.enabled
+        && (penates.is_none() || config.dav_push.allowed_push_servers.is_some());
+    if dav_push {
         let vapid_key = dav_push_store.get_vapid_keypair().await?;
         let dav_push_service = DavPushService::new(
             config.dav_push.allowed_push_servers,
@@ -183,7 +187,7 @@ pub async fn cmd_serve(
                 config.oidc.clone(),
                 config.caldav,
                 &config.nextcloud_login,
-                config.dav_push.enabled,
+                dav_push,
                 config.http.session_cookie_samesite_strict,
                 config.http.payload_limit_mb,
             )

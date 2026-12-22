@@ -11,7 +11,7 @@ use rustical_store::{Addressbook, AddressbookStore, auth::Principal};
 use tracing::instrument;
 use uuid::Uuid;
 
-#[instrument(skip(resource_service))]
+#[instrument(skip_all)]
 pub async fn route_import<AS: AddressbookStore, DP: DavPushStore>(
     Path((principal, addressbook_id)): Path<(String, String)>,
     user: Principal,

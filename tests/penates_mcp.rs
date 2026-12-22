@@ -1092,6 +1092,7 @@ async fn put(app: &axum::Router, cookie: &str, uid: &str, ics: &str) {
     let req = Request::put(format!("/caldav/principal/ann/home/{uid}.ics"))
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "text/calendar")
+        .header(header::ORIGIN, ORIGIN)
         .body(Body::from(ics.to_owned()))
         .unwrap();
     let res = send(app, req).await;
@@ -1106,13 +1107,17 @@ impl Ctx {
         sign_in(&self.app).await
     }
 
-    async fn stored(&self, id: &str) -> String {
-        let object = self
-            .cal_store
-            .get_object("ann", "home", id, false)
-            .await
-            .unwrap();
-        object.get_ics().replace("\r\n ", "")
+    /// The live object `uid` of Ann's calendar: its id and text.
+    async fn find(&self, uid: &str) -> Option<(String, String)> {
+        let objects = self.cal_store.get_objects("ann", "home").await.unwrap();
+        objects
+            .into_iter()
+            .find(|(_, o)| o.get_uid() == uid)
+            .map(|(id, o)| (id, o.get_ics().replace("\r\n ", "")))
+    }
+
+    async fn stored(&self, uid: &str) -> String {
+        self.find(uid).await.unwrap().1
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -1150,7 +1155,8 @@ async fn an_invitation_leaves_only_from_the_tool() {
     let args = |change: Value| {
         let mut args = json!({
             "calendar_id": "ann/home", "uid": "dinner-1", "kind": "invitation",
-            "title": "Dinner, at home", "start": DINNER_START, "recipients": ["bob@example.net"],
+            "title": "Dinner, at home", "start": DINNER_START, "end": "2035-06-12T22:00:00+02:00",
+        "location": "Terrace", "recipients": ["bob@example.net"],
         });
         for (k, v) in change.as_object().unwrap() {
             args[k] = v.clone();
@@ -1158,8 +1164,11 @@ async fn an_invitation_leaves_only_from_the_tool() {
         args
     };
     for (change, reason) in [
-        (json!({"title": "Lunch"}), "title and start"),
-        (json!({"start": "2035-06-12T19:30:00Z"}), "title and start"),
+        (json!({"title": "Lunch"}), "must be the event's"),
+        (
+            json!({"start": "2035-06-12T19:30:00Z"}),
+            "must be the event's",
+        ),
         (
             json!({"recipients": ["bob@example.net", "eve@example.net"]}),
             "not a guest",
@@ -1254,7 +1263,8 @@ async fn a_send_without_an_answer_is_not_called_a_failure() {
     put(&ctx.app, &cookie, "dinner-1", DINNER).await;
     let args = json!({
         "calendar_id": "ann/home", "uid": "dinner-1", "kind": "invitation",
-        "title": "Dinner, at home", "start": DINNER_START, "recipients": ["bob@example.net"],
+        "title": "Dinner, at home", "start": DINNER_START, "end": "2035-06-12T22:00:00+02:00",
+        "location": "Kitchen", "recipients": ["bob@example.net"],
     });
     ctx.mail.lock().unwrap().refusal = Some("timed_out");
     let sent = ok(&ctx.app, "ann", "invitation_send", args.clone()).await;
@@ -1362,7 +1372,8 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
 
 fn respond(id: &str, answer: &str) -> Value {
     json!({"id": id, "calendar_id": "ann/home", "answer": answer, "title": "Lunch",
-           "start": "2035-07-01T10:00:00Z", "organizer": "bob@example.net"})
+           "start": "2035-07-01T10:00:00Z", "end": "2035-07-01T11:00:00Z",
+           "organizer": "bob@example.net", "sent_by": "bob@example.net"})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1398,6 +1409,9 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
         ("title", "Party"),
         ("start", "2035-07-02T10:00:00Z"),
         ("organizer", "eve@example.net"),
+        ("sent_by", "eve@example.net"),
+        ("end", "2035-07-01T12:00:00Z"),
+        ("location", "Elsewhere"),
     ] {
         let mut args = respond(&id, "accepted");
         args[key] = json!(wrong);
@@ -1414,12 +1428,7 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
     );
     ctx.mail.lock().unwrap().refusal = None;
     assert_eq!(list().await["open"].as_array().unwrap().len(), 1);
-    assert!(
-        ctx.cal_store
-            .get_object("ann", "home", "lunch-1", false)
-            .await
-            .is_err()
-    );
+    assert!(ctx.find("lunch-1").await.is_none());
 
     let done = ok(a, "ann", "invitation_respond", respond(&id, "accepted")).await;
     assert_eq!(
@@ -1446,14 +1455,9 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
     assert_eq!(list().await["open"], json!([]));
 
     // Ann adds an alarm, Bob moves the lunch, Ann declines.
-    let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nDESCRIPTION:go\r\nEND:VALARM\r\nEND:VEVENT";
-    put(
-        a,
-        &cookie,
-        "lunch-1",
-        &ctx.stored("lunch-1").await.replace("END:VEVENT", alarm),
-    )
-    .await;
+    let alarm = "CATEGORIES:Friends\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nDESCRIPTION:go\r\nEND:VALARM\r\nEND:VEVENT";
+    let (object_id, copy) = ctx.find("lunch-1").await.unwrap();
+    put(a, &cookie, &object_id, &copy.replace("END:VEVENT", alarm)).await;
     let moved = LUNCH
         .replace("SEQUENCE:0", "SEQUENCE:1")
         .replace("0701T1", "0702T1");
@@ -1463,6 +1467,7 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
     assert_eq!(listed["open"][0]["changes_event_in"], "ann/home");
     let mut args = respond(&later, "declined");
     args["start"] = json!("2035-07-02T10:00:00Z");
+    args["end"] = json!("2035-07-02T11:00:00Z");
     ok(a, "ann", "invitation_respond", args).await;
     let stored = ctx.stored("lunch-1").await;
     for part in [
@@ -1470,6 +1475,7 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
         "PARTSTAT=DECLINED:mailto:ann",
         "TRANSP:TRANSPARENT",
         "DESCRIPTION:go",
+        "CATEGORIES:Friends",
     ] {
         assert!(stored.contains(part), "{part} missing in {stored}");
     }
@@ -1501,7 +1507,8 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
         "REQUEST",
         &LUNCH.replace("SEQUENCE:0", "SEQUENCE:3"),
     );
-    ok(a, "ann", "invitation_respond", respond(&again, "tentative")).await;
+    let done = ok(a, "ann", "invitation_respond", respond(&again, "tentative")).await;
+    assert_eq!(done["answer"], "tentative", "{done}");
     assert!(
         ctx.stored("lunch-1")
             .await
@@ -1529,4 +1536,178 @@ async fn an_invitation_cannot_take_over_another_event() {
     assert!(refused.contains("same id"), "{refused}");
     assert_eq!(ctx.sent().len(), 0);
     assert_eq!(ctx.stored("dinner-1").await, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_change_neither_replaces_nor_hides_the_real_one() {
+    let ctx = setup().await;
+    ctx.ann().await;
+    let a = &ctx.app;
+    let id = ctx.receive("bob@example.net", "REQUEST", LUNCH);
+    let forged = LUNCH
+        .replace("SEQUENCE:0", "SEQUENCE:999")
+        .replace("0701T1", "0705T1");
+    let eve = ctx.receive("eve@example.net", "REQUEST", &forged);
+    let list = || ok(a, "ann", "invitations_list", json!({}));
+    let listed = list().await;
+    assert_eq!(listed["open"].as_array().unwrap().len(), 2, "{listed}");
+    ok(a, "ann", "invitation_respond", respond(&id, "accepted")).await;
+    let before = ctx.stored("lunch-1").await;
+
+    let listed = list().await;
+    assert_eq!(listed["open"][0]["sent_by"], "eve@example.net");
+    assert_eq!(listed["open"][0]["answerable"], json!(false));
+    let mut args = respond(&eve, "accepted");
+    args["start"] = json!("2035-07-05T10:00:00Z");
+    args["end"] = json!("2035-07-05T11:00:00Z");
+    args["sent_by"] = json!("eve@example.net");
+    let refused = call(a, "ann", "invitation_respond", args)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("not by the event's organizer"),
+        "{refused}"
+    );
+    assert_eq!(ctx.stored("lunch-1").await, before);
+    assert_eq!(ctx.sent().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calendar_service_can_change_what_it_mailed() {
+    let ctx = setup().await;
+    ctx.ann().await;
+    let a = &ctx.app;
+    let mut args = respond(
+        &ctx.receive("service@calendar.example", "REQUEST", LUNCH),
+        "accepted",
+    );
+    args["sent_by"] = json!("service@calendar.example");
+    ok(a, "ann", "invitation_respond", args.clone()).await;
+    let later = LUNCH.replace("SEQUENCE:0", "SEQUENCE:1\r\nLOCATION:Park");
+    args["id"] = json!(ctx.receive("service@calendar.example", "REQUEST", &later));
+    args["location"] = json!("Park");
+    ok(a, "ann", "invitation_respond", args).await;
+    assert!(ctx.stored("lunch-1").await.contains("LOCATION:Park"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hostile_invitations_carry_nothing_into_the_answer() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let zone = "BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nSUMMARY:evil\r\nBEGIN:STANDARD\r\n\
+                TZNAME:evil\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n\
+                END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID";
+    for tzid in ["Europe/Paris", "Bob's own"] {
+        let ics = LUNCH
+            .replace("BEGIN:VEVENT\r\nUID", &zone.replace("Europe/Paris", tzid))
+            .replace("lunch-1", tzid)
+            .replace(
+                "DTSTART:20350701T100000Z",
+                &format!("DTSTART;TZID={tzid}:20350701T120000"),
+            )
+            .replace(
+                "DTEND:20350701T110000Z",
+                &format!("DTEND;TZID={tzid}:20350701T130000"),
+            );
+        ctx.receive("bob@example.net", "REQUEST", &ics);
+    }
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    let open = listed["open"].as_array().unwrap();
+    assert!(!open.is_empty(), "{listed}");
+    for i in open {
+        let mut args = respond(i["id"].as_str().unwrap(), "accepted");
+        args["start"] = i["start"].clone();
+        args["end"] = i["end"].clone();
+        ok(a, "ann", "invitation_respond", args).await;
+    }
+    for mail in ctx.sent() {
+        let ics = mail["ics"].as_str().unwrap();
+        assert!(
+            ics.contains("BEGIN:VTIMEZONE") && !ics.contains("evil"),
+            "{ics}"
+        );
+    }
+
+    // Read differently by each app, or slow to expand.
+    ctx.mail.lock().unwrap().inbox.clear();
+    ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("SEQUENCE:0", "SUMMARY:Party"),
+    );
+    ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("SEQUENCE:0", "RRULE:FREQ=SECONDLY"),
+    );
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(
+        (&listed["open"], &listed["unreadable"]),
+        (&json!([]), &json!(2))
+    );
+
+    // The id of something that is not an event.
+    let todo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VTODO\r\nUID:lunch-1\r\n\
+                DTSTAMP:20260101T080000Z\r\nSUMMARY:Mine\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    put(a, &cookie, "lunch-1", todo).await;
+    let sent = ctx.sent().len();
+    let id = ctx.receive("bob@example.net", "REQUEST", LUNCH);
+    let refused = call(a, "ann", "invitation_respond", respond(&id, "accepted"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("same id"), "{refused}");
+    assert_eq!(ctx.sent().len(), sent);
+    assert!(ctx.stored("lunch-1").await.contains("SUMMARY:Mine"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dav_writes_with_a_session_come_from_our_pages_only() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let request = |origin: &str, body: String| {
+        Request::put("/caldav/principal/ann/home/dinner-1.ics")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "text/calendar")
+            .header(header::ORIGIN, origin)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let res = send(&ctx.app, request("https://jellyfin.example", DINNER.into())).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let every_second = DINNER.replace("SEQUENCE:2", "RRULE:FREQ=SECONDLY");
+    let res = send(&ctx.app, request(ORIGIN, every_second)).await;
+    assert!(res.status().is_client_error(), "{}", res.status());
+    assert!(ctx.find("dinner-1").await.is_none());
+
+    let deep = "<C:comp-filter name=\"VEVENT\">".repeat(50_000);
+    let req = Request::builder()
+        .method("REPORT")
+        .uri("/caldav/principal/ann/home")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(format!(
+            "<C:calendar-query xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:filter>{deep}"
+        )))
+        .unwrap();
+    assert!(send(&ctx.app, req).await.status().is_client_error());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_does_not_replace_the_trash() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let gone = json!({"calendar_id": "ann/home", "uid": "dinner-1"});
+    ok(a, "ann", "event_delete", gone).await;
+    let id = ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("lunch-1", "dinner-1"),
+    );
+    let refused = call(a, "ann", "invitation_respond", respond(&id, "accepted"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("the trash"), "{refused}");
+    assert_eq!(ctx.sent().len(), 0);
 }

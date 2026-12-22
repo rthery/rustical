@@ -13,7 +13,7 @@ use rustical_ical::CalendarObjectType;
 use rustical_store::{Calendar, CalendarMetadata, CalendarStore, auth::Principal};
 use tracing::instrument;
 
-#[instrument(skip(resource_service))]
+#[instrument(skip(resource_service, body))]
 pub async fn route_import<C: CalendarStore, DP: DavPushStore>(
     Path((principal, cal_id)): Path<(String, String)>,
     user: Principal,
@@ -29,6 +29,13 @@ pub async fn route_import<C: CalendarStore, DP: DavPushStore>(
         .map_or_default(|TypedHeader(overwrite)| overwrite)
         .into();
 
+    if rustical_ical::repeats_too_often(&body) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "an event repeats every hour at most",
+        )
+            .into_response());
+    }
     let parser = IcalParser::from_slice(body.as_bytes());
     let cal = match parser.expect_one() {
         Ok(cal) => cal,

@@ -734,3 +734,30 @@ async fn bad_import_files_answer_400() {
     atrium.abort();
     ctx.push.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_cannot_be_framed_and_flows_are_bounded() {
+    let ctx = setup().await;
+    let start = || {
+        Request::post("/index.php/login/v2")
+            .header(header::HOST, "diarium.example")
+            .header(header::USER_AGENT, "x".repeat(5000))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = send(&ctx.app, start()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    for uri in ["/frontend/login", "/index.php/login/v2/flow/x", "/caldav"] {
+        let res = send(&ctx.app, Request::get(uri).body(Body::empty()).unwrap()).await;
+        let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+        assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+    for _ in 0..199 {
+        send(&ctx.app, start()).await;
+    }
+    let res = send(&ctx.app, start()).await;
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+}

@@ -19,7 +19,10 @@ use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use http::header::{AUTHORIZATION, HeaderMap};
+use http::header::{
+    AUTHORIZATION, CONTENT_SECURITY_POLICY, COOKIE, HeaderMap, REFERRER_POLICY,
+    STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS,
+};
 use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
@@ -214,6 +217,10 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                     trusted_proxy,
                 }),
                 authenticate::<AP>,
+            ))
+            .layer(middleware::map_response_with_state(
+                Arc::new(PageHeaders::new(&self.atrium_url, &self.public_origin)?),
+                page_headers,
             )))
     }
 
@@ -319,6 +326,41 @@ fn internal(e: impl std::fmt::Display) -> Response {
 }
 
 /// Pages a browser opens with the Atrium session: the frontend and the Nextcloud login form.
+/// Headers of the frontend and DAV answers, where core's hardening is not used: the
+/// frontend still has an inline script, which core's policy forbids.
+struct PageHeaders {
+    csp: HeaderValue,
+    https: bool,
+}
+
+impl PageHeaders {
+    fn new(atrium_url: &str, public_origin: &str) -> std::io::Result<Self> {
+        let atrium = atrium_url.trim_end_matches('/');
+        let csp = format!(
+            "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {atrium}"
+        );
+        Ok(Self {
+            csp: HeaderValue::from_str(&csp).map_err(std::io::Error::other)?,
+            https: public_origin.starts_with("https://"),
+        })
+    }
+}
+
+async fn page_headers(State(headers): State<Arc<PageHeaders>>, mut res: Response) -> Response {
+    let out = res.headers_mut();
+    out.entry(CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| headers.csp.clone());
+    out.entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    out.entry(REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("same-origin"));
+    if headers.https {
+        out.entry(STRICT_TRANSPORT_SECURITY)
+            .or_insert(HeaderValue::from_static("max-age=63072000"));
+    }
+    res
+}
+
 fn is_browser_path(path: &str) -> bool {
     path == "/frontend"
         || path.starts_with("/frontend/")
@@ -364,6 +406,13 @@ async fn authenticate<AP: AuthenticationProvider>(
             return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
         }
         req.headers_mut().remove(AUTHORIZATION);
+    } else if !matches!(req.method().as_str(), "PROPFIND" | "REPORT")
+        && !safe
+        && !same_origin(req.headers(), &p.origin)
+    {
+        // DAV clients use app tokens. A session is for our own pages: a page of a sibling
+        // site must not write with it.
+        req.headers_mut().remove(COOKIE);
     }
     let principal = match p.sessions.authenticate(req.headers()).await {
         Ok(Some(user)) => match p.principal(&user).await {

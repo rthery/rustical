@@ -3,7 +3,7 @@
 //! outside these tools: a `CalDAV` write never leaves the house. Received calendars are
 //! untrusted, and so is the sender of the mail that carried them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use penates_core::peer;
@@ -28,6 +28,9 @@ const MAX_LINES: usize = 5000;
 const MAX_EVENTS: usize = 50;
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
+/// On a stored invitation: the address that mailed it, the only one besides the
+/// organizer's that can change or cancel it (calendar services mail for their users).
+const SENDER: &str = "X-PENATES-SENDER";
 
 /// What an event says to other people. Alarms, notes and vendor fields stay home, and
 /// those of a received event are not stored.
@@ -51,6 +54,37 @@ const SHARED: [&str; 19] = [
     "DTSTAMP",
     "ORGANIZER",
     "ATTENDEE",
+];
+/// Repeated, these read differently in each app.
+const SINGLE: [&str; 17] = [
+    "UID",
+    "DTSTART",
+    "DTEND",
+    "DURATION",
+    "SUMMARY",
+    "DESCRIPTION",
+    "LOCATION",
+    "GEO",
+    "URL",
+    "STATUS",
+    "PRIORITY",
+    "RRULE",
+    "RECURRENCE-ID",
+    "SEQUENCE",
+    "DTSTAMP",
+    "ORGANIZER",
+    "TRANSP",
+];
+/// What a time zone needs; the rest is free text.
+const ZONE: [&str; 8] = [
+    "BEGIN",
+    "END",
+    "TZID",
+    "DTSTART",
+    "TZOFFSETFROM",
+    "TZOFFSETTO",
+    "RRULE",
+    "RDATE",
 ];
 const PERSON_PARAMS: [&str; 5] = ["CN", "CUTYPE", "ROLE", "PARTSTAT", "RSVP"];
 const VALUE_PARAMS: [&str; 2] = ["TZID", "VALUE"];
@@ -123,6 +157,13 @@ struct SendArgs {
     kind: Kind,
     title: String,
     start: String,
+    end: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    repeats: bool,
     recipients: Vec<String>,
 }
 
@@ -140,7 +181,13 @@ struct RespondArgs {
     answer: Answer,
     title: String,
     start: String,
+    end: String,
+    #[serde(default)]
+    location: String,
+    #[serde(default)]
+    repeats: bool,
     organizer: String,
+    sent_by: String,
 }
 
 /// One VEVENT: its own lines, and its alarms whole.
@@ -241,7 +288,9 @@ impl Parsed {
                     if rest.is_empty() && l.name == "TZID" {
                         zone.0.clone_from(&l.value);
                     }
-                    zone.1.push(l.clone());
+                    if ZONE.contains(&l.name.as_str()) {
+                        zone.1.push(l.clone());
+                    }
                 }
                 ["VCALENDAR", "VEVENT"] if !begin && !end => {
                     out.events.last_mut()?.lines.push(l.clone());
@@ -257,7 +306,9 @@ impl Parsed {
             }
         }
         let uid = out.events.first()?.value("UID")?.to_owned();
-        let one_event = out.events.iter().all(|e| e.value("UID") == Some(&uid));
+        let one_event = out.events.iter().all(|e| {
+            e.value("UID") == Some(&uid) && SINGLE.iter().all(|name| e.all(name).count() <= 1)
+        });
         let done = calendars == 1 && open.is_empty();
         (done && one_event && out.events.len() <= MAX_EVENTS).then_some(out)
     }
@@ -300,9 +351,7 @@ impl Parsed {
         }
         let mut out = Vec::new();
         for name in names {
-            if let Some((_, zone)) = self.zones.iter().find(|(id, _)| id == name) {
-                out.extend(zone.iter().cloned());
-            } else if let Some(ics) = vtimezones_rs::VTIMEZONES.get(name) {
+            if let Some(ics) = vtimezones_rs::VTIMEZONES.get(name) {
                 let mut inside = false;
                 for l in parse_lines(ics) {
                     let zone = l.value == "VTIMEZONE";
@@ -313,6 +362,8 @@ impl Parsed {
                     }
                     inside &= !last;
                 }
+            } else if let Some((_, zone)) = self.zones.iter().find(|(id, _)| id == name) {
+                out.extend(zone.iter().cloned());
             }
         }
         out
@@ -423,34 +474,58 @@ fn times(master: &IcalEvent, cal_tz: Option<chrono_tz::Tz>) -> (Span, String, St
     (s, start, end, all_day)
 }
 
-/// Whether the approval card showed this event: what was approved is what is sent.
-fn check_shown(
-    event: &Event,
-    start: &str,
-    shown_title: &str,
-    shown_start: &str,
-) -> Result<(), ToolError> {
-    let same_start = start == shown_start.trim()
+/// What the approval card shows of an event.
+struct Shown<'a> {
+    title: &'a str,
+    start: &'a str,
+    end: &'a str,
+    location: &'a str,
+    repeats: bool,
+}
+
+fn same_time(a: &str, b: &str) -> bool {
+    a == b
         || matches!(
             (
-                chrono::DateTime::parse_from_rfc3339(start),
-                chrono::DateTime::parse_from_rfc3339(shown_start.trim()),
+                chrono::DateTime::parse_from_rfc3339(a),
+                chrono::DateTime::parse_from_rfc3339(b),
             ),
             (Ok(a), Ok(b)) if a == b
-        );
-    if title(event).trim() != shown_title.trim() || !same_start {
-        return Err(invalid(format!(
-            "title and start must be the event's: {:?}, {start}",
+        )
+}
+
+impl Shown<'_> {
+    /// What was approved is what is sent.
+    fn check(
+        &self,
+        event: &Event,
+        object: &CalendarObject,
+        cal_tz: Option<chrono_tz::Tz>,
+    ) -> Result<(), ToolError> {
+        let (master, overrides) = typed(object).ok_or(ToolError::NotFound)?;
+        let (_, start, end, _) = times(master, cal_tz);
+        let location = event.value("LOCATION").map_or_default(short);
+        let repeats = is_recurring(master, overrides);
+        if title(event).trim() == self.title.trim()
+            && location.trim() == self.location.trim()
+            && same_time(&start, self.start.trim())
+            && same_time(&end, self.end.trim())
+            && repeats == self.repeats
+        {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "these must be the event's: title {:?}, start {start}, end {end}, location {location:?}, repeats {repeats}",
             title(event)
-        )));
+        )))
     }
-    Ok(())
 }
 
 /// An invitation the user can answer.
 struct Request {
     calendar: Parsed,
     organizer: String,
+    sender: String,
     sequence: u32,
     stamp: String,
     /// The event as it would be stored, unanswered.
@@ -465,7 +540,22 @@ impl Request {
         }
         id_arg(calendar.uid(), "uid").ok()?;
         let organizer = calendar.organizer().filter(|o| o != me)?;
+        let sender = plain_address(&received.from)?;
         if !calendar.attends(me) {
+            return None;
+        }
+        // No one meets every hour, and expanding such a rule is slow.
+        if calendar
+            .events
+            .iter()
+            .flat_map(|e| e.all("RRULE"))
+            .any(|l| {
+                let rule = l.value.to_ascii_uppercase();
+                ["SECONDLY", "MINUTELY", "HOURLY"]
+                    .iter()
+                    .any(|f| rule.contains(f))
+            })
+        {
             return None;
         }
         let events = calendar.events.iter().map(shared).collect();
@@ -476,9 +566,14 @@ impl Request {
             sequence: master.sequence(),
             stamp: master.value("DTSTAMP").unwrap_or_default().to_owned(),
             organizer,
+            sender,
             object,
             calendar,
         })
+    }
+
+    fn version(&self) -> (u32, &str) {
+        (self.sequence, &self.stamp)
     }
 
     /// A change to single occurrences, sent without its series.
@@ -494,7 +589,29 @@ struct Stored {
     calendar: Parsed,
 }
 
+/// The user's events with the UIDs of received calendars.
+#[derive(Default)]
+struct Own {
+    events: HashMap<String, Stored>,
+    /// UIDs of objects that are not readable events: never replaced.
+    taken: HashSet<String>,
+}
+
 impl Stored {
+    /// Whether `sender` can change this event for `organizer`.
+    fn trusts(&self, organizer: &str, sender: &str) -> bool {
+        self.calendar.organizer().as_deref() == Some(organizer)
+            && (sender == organizer
+                || self.calendar.master().and_then(|e| e.value(SENDER)) == Some(sender))
+    }
+
+    fn stamp(&self) -> &str {
+        self.calendar
+            .master()
+            .and_then(|e| e.value("DTSTAMP"))
+            .unwrap_or_default()
+    }
+
     fn partstat_open(&self, me: &str) -> bool {
         self.calendar.master().is_none_or(|e| {
             e.all("ATTENDEE")
@@ -537,7 +654,7 @@ fn apply_reply(stored: &mut Parsed, reply: &Event, who: &str, me: &str) -> Appli
         .map(str::to_ascii_uppercase)
         .filter(|p| matches!(p.as_str(), "ACCEPTED" | "DECLINED" | "TENTATIVE"));
     let when = reply.value("DTSTAMP").unwrap_or_default();
-    let latest = (Utc::now() + TimeDelta::days(1))
+    let latest = (Utc::now() + TimeDelta::minutes(15))
         .format("%Y%m%dT%H%M%SZ")
         .to_string();
     let valid = when.len() == latest.len() && when.ends_with('Z') && when <= latest.as_str();
@@ -667,12 +784,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     }
 
     /// The user's own events with one of `uids`, writable calendars only.
-    async fn own_events(
-        &self,
-        p: &Principal,
-        uids: &[&str],
-    ) -> Result<HashMap<String, Stored>, ToolError> {
-        let mut out: HashMap<String, Stored> = HashMap::with_capacity(uids.len());
+    async fn own_events(&self, p: &Principal, uids: &[&str]) -> Result<Own, ToolError> {
+        let mut out = Own::default();
         if uids.is_empty() {
             return Ok(out);
         }
@@ -691,18 +804,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 .map_err(store_err)?;
             for (object_id, object) in objects {
                 let uid = object.get_uid();
-                if object.get_object_type() != CalendarObjectType::Event
-                    || !uids.contains(&uid)
-                    || out.contains_key(uid)
-                {
+                if !uids.contains(&uid) || out.events.contains_key(uid) {
                     continue;
                 }
-                let Some(calendar) = Parsed::read(object.get_ics()) else {
-                    tracing::warn!(calendar = %calendar_id(&cal), "stored event cannot be read");
+                let calendar = Parsed::read(object.get_ics())
+                    .filter(|_| object.get_object_type() == CalendarObjectType::Event);
+                let uid = uid.to_owned();
+                let Some(calendar) = calendar else {
+                    out.taken.insert(uid);
                     continue;
                 };
-                let uid = uid.to_owned();
-                out.insert(
+                out.events.insert(
                     uid,
                     Stored {
                         cal: cal.clone(),
@@ -736,6 +848,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         event.then_some((object, true)).ok_or(ToolError::NotFound)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn invitation_send(
         &self,
         caller: &McpCaller,
@@ -757,7 +870,6 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
         let (object, deleted) = self.event_or_deleted(&cal, uid).await?;
-        let (typed_master, _) = typed(&object).ok_or(ToolError::NotFound)?;
         let calendar =
             Parsed::read(object.get_ics()).ok_or_else(|| invalid("this event cannot be read"))?;
         let master = calendar.master().ok_or(ToolError::NotFound)?;
@@ -782,8 +894,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 }
             }));
         }
-        let (_, start, _, _) = times(typed_master, cal.get_timezone());
-        check_shown(master, &start, &a.title, &a.start)?;
+        Shown {
+            title: &a.title,
+            start: &a.start,
+            end: &a.end,
+            location: &a.location,
+            repeats: a.repeats,
+        }
+        .check(master, &object, cal.get_timezone())?;
+        let description = master.value("DESCRIPTION").map_or_default(unescape);
+        if description.trim() != a.description.trim() {
+            return Err(invalid(format!(
+                "description must be the event's, which guests receive: {description:?}"
+            )));
+        }
         if let Some(stranger) = recipients
             .iter()
             .find(|r| **r == me || !calendar.attends(r))
@@ -929,14 +1053,19 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let calendars: Vec<Option<Parsed>> =
             received.iter().map(|r| Parsed::read(&r.ics)).collect();
         let uids: Vec<&str> = calendars.iter().flatten().map(Parsed::uid).collect();
-        let mut stored = self.own_events(&p, &uids).await?;
+        let Own {
+            events: mut stored,
+            taken,
+        } = self.own_events(&p, &uids).await?;
         let answers = self.apply_replies(&received, &mut stored, &me).await?;
 
         let mut unreadable = 0;
-        // The latest version of each invitation, with what cancels it.
-        let mut open: BTreeMap<(String, String), (&Received, Request)> = BTreeMap::new();
+        // The latest version of each invitation, by event, organizer and sender: a forged
+        // mail does not hide the real one.
+        let mut open: BTreeMap<(String, String, String, bool), (&Received, Request)> =
+            BTreeMap::new();
         let mut cancelled = Vec::new();
-        let mut cancels: HashMap<(&str, String), u32> = HashMap::new();
+        let mut cancels: HashMap<(&str, String, String), u32> = HashMap::new();
         for (r, calendar) in received.iter().zip(&calendars) {
             match r.method {
                 Method::Reply => {}
@@ -945,54 +1074,51 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                         unreadable += 1;
                         continue;
                     };
-                    let key = (request.calendar.uid().to_owned(), request.organizer.clone());
-                    let version = (request.sequence, request.stamp.as_str());
+                    let key = (
+                        request.calendar.uid().to_owned(),
+                        request.organizer.clone(),
+                        request.sender.clone(),
+                        request.occurrences_only(),
+                    );
                     if open
                         .get(&key)
-                        .is_none_or(|(_, o)| version > (o.sequence, o.stamp.as_str()))
+                        .is_none_or(|(_, o)| request.version() > o.version())
                     {
                         open.insert(key, (r, request));
                     }
                 }
                 Method::Cancel => {
-                    let Some(c) = calendar.as_ref().filter(|c| c.methods == ["CANCEL"]) else {
+                    let read = calendar
+                        .as_ref()
+                        .filter(|c| c.methods == ["CANCEL"])
+                        .and_then(|c| Some((c, c.organizer()?, plain_address(&r.from)?)));
+                    let Some((c, organizer, sender)) = read else {
                         unreadable += 1;
                         continue;
                     };
-                    let organizer = c.organizer();
-                    let whole = c.events.iter().any(|e| !e.is_occurrence());
-                    let Some(organizer) =
-                        organizer.filter(|o| whole && plain_address(&r.from).as_ref() == Some(o))
-                    else {
-                        continue;
-                    };
-                    let sequence = c.master().map_or(0, Event::sequence);
-                    if let Some(s) = stored.get(c.uid()).filter(|s| {
-                        s.calendar.organizer().as_ref() == Some(&organizer)
-                            && organizer != me
-                            && s.sequence() <= sequence
-                            && !s.calendar.master().is_some_and(Event::cancelled)
-                    }) {
-                        cancelled.push(json!({
-                            "uid": c.uid(),
-                            "calendar_id": calendar_id(&s.cal),
-                            "title": s.calendar.master().map(title),
-                            "organizer": organizer,
-                        }));
+                    if let Some(s) = stored.get(c.uid())
+                        && let Some(entry) = cancelled_entry(c, &organizer, &sender, s, &me)
+                    {
+                        cancelled.push(entry);
                     }
-                    let latest = cancels.entry((c.uid(), organizer)).or_default();
-                    *latest = sequence.max(*latest);
+                    if c.events.iter().any(|e| !e.is_occurrence()) {
+                        let sequence = c.master().map_or(0, Event::sequence);
+                        let latest = cancels.entry((c.uid(), organizer, sender)).or_default();
+                        *latest = sequence.max(*latest);
+                    }
                 }
             }
         }
         let mut listed: Vec<(chrono::DateTime<Utc>, Value)> = open
             .iter()
-            .filter(|((uid, by), (_, request))| {
+            .filter(|((uid, by, from, _), (_, request))| {
                 cancels
-                    .get(&(uid.as_str(), by.clone()))
+                    .get(&(uid.as_str(), by.clone(), from.clone()))
                     .is_none_or(|sequence| *sequence < request.sequence)
             })
-            .filter_map(|((uid, _), (r, request))| open_entry(r, request, stored.get(uid), &me))
+            .filter_map(|((uid, ..), (r, request))| {
+                open_entry(r, request, stored.get(uid), taken.contains(uid), &me)
+            })
             .collect();
         listed.sort_by_key(|(start, _)| *start);
         let open: Vec<Value> = listed.into_iter().map(|(_, v)| v).collect();
@@ -1002,6 +1128,86 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             "cancelled": cancelled,
             "unreadable": unreadable,
         })))
+    }
+
+    /// The user's copy of an invitation, refused when the mail may not change it.
+    async fn replaced(
+        &self,
+        p: &Principal,
+        request: &Request,
+    ) -> Result<Option<Stored>, ToolError> {
+        let uid = request.calendar.uid();
+        let mut own = self.own_events(p, &[uid]).await?;
+        let stored = own.events.remove(uid);
+        if own.taken.contains(uid) {
+            return Err(invalid("the calendar has something else with the same id"));
+        }
+        if let Some(s) = &stored {
+            if s.calendar.organizer().as_ref() != Some(&request.organizer) {
+                return Err(invalid("another event of the user has the same id"));
+            }
+            if !s.trusts(&request.organizer, &request.sender) {
+                return Err(invalid(format!(
+                    "this change was mailed by {}, not by the event's organizer",
+                    request.sender
+                )));
+            }
+            if s.sequence() > request.sequence {
+                return Err(invalid(
+                    "this invitation is outdated: the calendar has a later version",
+                ));
+            }
+        }
+        Ok(stored)
+    }
+
+    /// The object id for a new invitation, and whether it takes back a trashed copy of it:
+    /// the store keeps one object per UID, trash included. Refused when the trash has
+    /// something else under that UID.
+    async fn new_object_id(
+        &self,
+        cal: &Calendar,
+        request: &Request,
+    ) -> Result<(String, bool), ToolError> {
+        let uid = request.calendar.uid();
+        let own_id = penates_core::b64url(&penates_core::sha256(uid));
+        for id in [uid, own_id.as_str()] {
+            let found = self.cal.get_object(&cal.principal, &cal.id, id, true).await;
+            match found.map_err(store_err) {
+                Ok(object) if object.get_uid() == uid => {
+                    let copy = Parsed::read(object.get_ics()).and_then(|c| c.organizer());
+                    if copy.as_ref() != Some(&request.organizer) {
+                        return Err(invalid("the trash has something else with the same id"));
+                    }
+                    return Ok((id.to_owned(), true));
+                }
+                Ok(_) | Err(ToolError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((own_id, false))
+    }
+
+    /// Stores the answered event over a fresh read: sending takes a while, and the user
+    /// may have edited it from a phone meanwhile.
+    async fn store_answer(
+        &self,
+        p: &Principal,
+        cal: &Calendar,
+        request: &Request,
+        me: &str,
+        answer: Answer,
+    ) -> Result<(), ToolError> {
+        let stored = self.replaced(p, request).await?;
+        let object = import_event(&answered(request, stored.as_ref(), me, answer))?;
+        let (cal, (object_id, overwrite)) = match &stored {
+            Some(s) => (&s.cal, (s.object_id.clone(), true)),
+            None => (cal, self.new_object_id(cal, request).await?),
+        };
+        self.cal
+            .put_object(&cal.principal, &cal.id, &object_id, object, overwrite)
+            .await
+            .map_err(store_err)
     }
 
     pub(super) async fn invitation_respond(
@@ -1019,11 +1225,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let user = caller.user.id;
         let me = self.own_address(user).await?;
         let received = self.received(user, MAX_DAYS).await?;
-        let received = received
+        let mail = received
             .iter()
             .find(|r| r.id == id)
             .ok_or(ToolError::NotFound)?;
-        let request = Request::read(received, &me)
+        let request = Request::read(mail, &me)
             .ok_or_else(|| invalid("this is not an invitation to the user"))?;
         if request.occurrences_only() {
             return Err(invalid(
@@ -1031,24 +1237,44 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             ));
         }
         let uid = request.calendar.uid();
-        let stored = self.own_events(&p, &[uid]).await?.remove(uid);
-        if let Some(s) = &stored {
-            if s.calendar.organizer().as_ref() != Some(&request.organizer) {
-                return Err(invalid("another event of the user has the same id"));
-            }
-            if s.sequence() > request.sequence {
-                return Err(invalid(
-                    "this invitation is outdated: the calendar has a later version",
-                ));
-            }
+        let later = received
+            .iter()
+            .filter(|r| r.id != id)
+            .filter_map(|r| Request::read(r, &me))
+            .any(|o| {
+                o.calendar.uid() == uid
+                    && o.organizer == request.organizer
+                    && o.sender == request.sender
+                    && !o.occurrences_only()
+                    && o.version() > request.version()
+            });
+        if later {
+            return Err(invalid(
+                "this invitation is outdated: answer the later one of invitations_list",
+            ));
         }
+        let stored = self.replaced(&p, &request).await?;
         let cal = stored.as_ref().map_or(&cal, |s| &s.cal);
+        if stored.is_none() {
+            self.new_object_id(cal, &request).await?;
+        }
         let master = request.calendar.master().ok_or(ToolError::NotFound)?;
-        let (typed_master, _) = typed(&request.object).ok_or(ToolError::NotFound)?;
         // Floating times and dates are shown as `invitations_list` does.
         let shown_tz = stored.as_ref().and_then(|s| s.cal.get_timezone());
-        let (_, start, _, _) = times(typed_master, shown_tz);
-        check_shown(master, &start, &a.title, &a.start)?;
+        Shown {
+            title: &a.title,
+            start: &a.start,
+            end: &a.end,
+            location: &a.location,
+            repeats: a.repeats,
+        }
+        .check(master, &request.object, shown_tz)?;
+        if plain_address(&a.sent_by).as_ref() != Some(&request.sender) {
+            return Err(invalid(format!(
+                "sent_by must be the invitation's: {}",
+                request.sender
+            )));
+        }
         if plain_address(&a.organizer).as_ref() != Some(&request.organizer) {
             return Err(invalid(format!(
                 "organizer must be the invitation's: {}",
@@ -1056,7 +1282,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             )));
         }
 
-        let object = import_event(&answered(&request, stored.as_ref(), &me, a.answer))?;
+        import_event(&answered(&request, stored.as_ref(), &me, a.answer))?;
         let reply = reply(&request, &me, a.answer);
         let message = Send {
             method: Method::Reply,
@@ -1065,25 +1291,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         // Sent first: after a refusal the invitation is still open.
         let sent = self.send_itip(user, &message).await?;
-        let object_id = stored.as_ref().map_or_else(
-            || {
-                let plain = uid.len() <= 128
-                    && uid
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_@.".contains(&b))
-                    && !uid.starts_with('.');
-                if plain {
-                    uid.to_owned()
-                } else {
-                    uuid::Uuid::new_v4().to_string()
-                }
-            },
-            |s| s.object_id.clone(),
-        );
-        self.cal
-            .put_object(&cal.principal, &cal.id, &object_id, object, true)
-            .await
-            .map_err(store_err)?;
+        if let Err(e) = self.store_answer(&p, cal, &request, &me, a.answer).await {
+            tracing::error!(error = ?e, user, "invitation answered but not stored");
+            return Ok(ToolOutput::json(json!({
+                "sent": if matches!(sent, Sent::Yes(_)) { json!(true) } else { json!("unknown") },
+                "stored": false,
+                "note": "the answer was mailed but the event could not be saved. Tell the user, and do not answer again",
+            })));
+        }
         tracing::info!(user, calendar = %calendar_id(cal), "invitation answered over MCP");
         let mut out = json!({
             "answer": a.answer.partstat().to_ascii_lowercase(),
@@ -1102,16 +1317,51 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     }
 }
 
+/// A cancellation of an event the user has, `None` when it changes nothing.
+fn cancelled_entry(
+    cancel: &Parsed,
+    organizer: &str,
+    sender: &str,
+    stored: &Stored,
+    me: &str,
+) -> Option<Value> {
+    let sequence = cancel.master().map_or(0, Event::sequence);
+    let applies = organizer != me
+        && stored.trusts(organizer, sender)
+        && stored.sequence() <= sequence
+        && !stored.calendar.master().is_some_and(Event::cancelled);
+    let occurrences: Vec<&str> = if cancel.events.iter().any(|e| !e.is_occurrence()) {
+        Vec::new()
+    } else {
+        cancel
+            .events
+            .iter()
+            .filter_map(|e| e.value("RECURRENCE-ID"))
+            .collect()
+    };
+    applies.then(|| {
+        json!({
+            "uid": cancel.uid(),
+            "calendar_id": calendar_id(&stored.cal),
+            "title": stored.calendar.master().map(title),
+            "organizer": organizer,
+            "only_dates": occurrences,
+        })
+    })
+}
+
 /// An invitation for the list with its start, `None` once answered or over.
 fn open_entry(
     received: &Received,
     request: &Request,
     known: Option<&Stored>,
+    taken: bool,
     me: &str,
 ) -> Option<(chrono::DateTime<Utc>, Value)> {
-    let foreign =
-        known.is_some_and(|s| s.calendar.organizer().as_ref() != Some(&request.organizer));
-    if known.is_some_and(|s| !foreign && s.sequence() >= request.sequence && !s.partstat_open(me)) {
+    let foreign = taken || known.is_some_and(|s| !s.trusts(&request.organizer, &request.sender));
+    if known.is_some_and(|s| {
+        !foreign && (s.sequence(), s.stamp()) >= request.version() && !s.partstat_open(me)
+    }) {
         return None;
     }
     let (master, overrides) = typed(&request.object)?;
@@ -1134,11 +1384,11 @@ fn open_entry(
             "start": start,
             "end": end,
             "all_day": all_day,
-            "recurring": recurring,
-            "location": event.value("LOCATION").map(short),
+            "repeats": recurring,
+            "location": event.value("LOCATION").map_or_default(short),
             "organizer": request.organizer,
             "organizer_name": organizer_name,
-            "sent_by": received.from,
+            "sent_by": request.sender,
             "guests": event.all("ATTENDEE").count(),
             "changes_event_in": known.filter(|_| !foreign).map(|s| calendar_id(&s.cal)),
             "answerable": !foreign && !request.occurrences_only(),
@@ -1168,36 +1418,63 @@ fn with_answers(ics: &str, calendar: &Parsed) -> Option<Vec<ContentLine>> {
     new.next().is_none().then_some(lines)
 }
 
-/// The event to store: the invitation's own fields, the user's answer and their alarms.
+/// The event to store: the invitation's own fields, the user's answer, and what the user
+/// added to their copy (alarms, private fields, changed dates of an unchanged series).
 fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer) -> String {
-    let events = request
-        .calendar
-        .events
-        .iter()
-        .map(|e| {
-            let mut lines = shared(e);
-            for l in &mut lines {
-                if l.name == "ATTENDEE" && address(l).as_deref() == Some(me) {
-                    l.params
-                        .replace_param("PARTSTAT".into(), answer.partstat().into());
-                    l.params.remove("RSVP");
-                }
+    let copies: &[Event] = stored.map_or(&[], |s| &s.calendar.events);
+    let mut events: Vec<Vec<ContentLine>> = Vec::with_capacity(request.calendar.events.len());
+    for e in &request.calendar.events {
+        let mut lines = shared(e);
+        for l in &mut lines {
+            if l.name == "ATTENDEE" && address(l).as_deref() == Some(me) {
+                l.params
+                    .replace_param("PARTSTAT".into(), answer.partstat().into());
+                l.params.remove("RSVP");
             }
-            if answer == Answer::Declined {
-                lines.push(line("TRANSP", "TRANSPARENT".into()));
+        }
+        if answer == Answer::Declined {
+            lines.push(line("TRANSP", "TRANSPARENT".into()));
+        }
+        lines.push(line(SENDER, request.sender.clone()));
+        if let Some(copy) = copies
+            .iter()
+            .find(|c| c.value("RECURRENCE-ID") == e.value("RECURRENCE-ID"))
+        {
+            lines.extend(
+                copy.lines
+                    .iter()
+                    .filter(|l| {
+                        !SHARED.contains(&l.name.as_str())
+                            && !matches!(l.name.as_str(), "TRANSP" | SENDER)
+                    })
+                    .cloned(),
+            );
+            lines.extend(copy.alarms.iter().cloned());
+        }
+        events.push(lines);
+    }
+    let same_series = |c: &Parsed, name: &str| {
+        c.master().and_then(|e| e.value(name))
+            == request.calendar.master().and_then(|e| e.value(name))
+    };
+    if let Some(s) = stored
+        && same_series(&s.calendar, "DTSTART")
+        && same_series(&s.calendar, "RRULE")
+    {
+        for copy in copies.iter().filter(|c| c.is_occurrence()) {
+            let id = copy.value("RECURRENCE-ID");
+            if !request
+                .calendar
+                .events
+                .iter()
+                .any(|e| e.value("RECURRENCE-ID") == id)
+            {
+                let mut lines = copy.lines.clone();
+                lines.extend(copy.alarms.iter().cloned());
+                events.push(lines);
             }
-            let alarms = stored
-                .and_then(|s| {
-                    s.calendar
-                        .events
-                        .iter()
-                        .find(|o| o.value("RECURRENCE-ID") == e.value("RECURRENCE-ID"))
-                })
-                .map(|o| o.alarms.clone());
-            lines.extend(alarms.into_iter().flatten());
-            lines
-        })
-        .collect();
+        }
+    }
     request.calendar.build(None, events)
 }
 

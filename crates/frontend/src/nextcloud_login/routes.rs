@@ -18,17 +18,21 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::instrument;
 
+const MAX_FLOWS: usize = 200;
+const MAX_APP_NAME: usize = 100;
+
 pub async fn post_nextcloud_login(
     Extension(state): Extension<Arc<NextcloudFlows>>,
     TypedHeader(host): TypedHeader<Host>,
     headers: HeaderMap,
-) -> Json<NextcloudLoginResponse> {
+) -> Result<Json<NextcloudLoginResponse>, StatusCode> {
     let flow_id = uuid::Uuid::new_v4().to_string();
     let token = uuid::Uuid::new_v4().to_string();
 
-    let app_name = headers
-        .typed_get::<UserAgent>()
-        .map_or_else(|| "Unnamed Client".to_owned(), |ua| ua.to_string());
+    let app_name = headers.typed_get::<UserAgent>().map_or_else(
+        || "Unnamed Client".to_owned(),
+        |ua| ua.to_string().chars().take(MAX_APP_NAME).collect(),
+    );
 
     {
         let mut flows = state.flows.write().await;
@@ -36,6 +40,10 @@ pub async fn post_nextcloud_login(
         // We also enforce that condition here to prevent a memory leak where unpolled flows would
         // never be cleaned up
         flows.retain(|_, flow| Utc::now() - flow.created_at < Duration::minutes(10));
+        // Anyone can start one
+        if flows.len() >= MAX_FLOWS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
         flows.insert(
             flow_id.clone(),
             NextcloudFlow {
@@ -46,13 +54,13 @@ pub async fn post_nextcloud_login(
             },
         );
     }
-    Json(NextcloudLoginResponse {
+    Ok(Json(NextcloudLoginResponse {
         login: format!("https://{host}/index.php/login/v2/flow/{flow_id}"),
         poll: NextcloudLoginPoll {
             token,
             endpoint: format!("https://{host}/index.php/login/v2/poll/{flow_id}"),
         },
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

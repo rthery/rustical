@@ -55,6 +55,9 @@ pub async fn route_post<AS: AddressbookStore, DP: DavPushStore>(
         chrono::Utc::now() + chrono::Duration::weeks(1)
     };
 
+    // Clients renew: a lost device or a removed member stops being told about changes.
+    let expires = expires.min(chrono::Utc::now() + chrono::Duration::weeks(1));
+
     let subscription = Subscription {
         id: sub_id.clone(),
         push_resource: request

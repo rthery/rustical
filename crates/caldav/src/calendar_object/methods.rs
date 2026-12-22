@@ -14,7 +14,7 @@ use rustical_store::auth::Principal;
 use std::str::FromStr;
 use tracing::{instrument, warn};
 
-#[instrument(skip(cal_store))]
+#[instrument(skip_all)]
 pub async fn get_event<C: CalendarStore>(
     Path(CalendarObjectPathComponents {
         principal,
@@ -54,7 +54,7 @@ pub async fn get_event<C: CalendarStore>(
     }
 }
 
-#[instrument(skip(cal_store))]
+#[instrument(skip_all)]
 pub async fn put_event<C: CalendarStore>(
     Path(CalendarObjectPathComponents {
         principal,
@@ -130,6 +130,9 @@ pub async fn put_event<C: CalendarStore>(
         }
     }
 
+    if rustical_ical::repeats_too_often(&body) {
+        return Err(Error::PreconditionFailed(Precondition::ValidCalendarData));
+    }
     let object = match CalendarObject::import(
         &body,
         Some(ParserOptions {
@@ -138,8 +141,7 @@ pub async fn put_event<C: CalendarStore>(
     ) {
         Ok(object) => object,
         Err(err) => {
-            warn!("invalid calendar data:\n{body}");
-            warn!("{err}");
+            warn!("invalid calendar data: {err}");
             return Err(Error::PreconditionFailed(Precondition::ValidCalendarData));
         }
     };
