@@ -389,6 +389,7 @@ const fn read(
         input_schema,
         read_only: true,
         confirm: None,
+        ask: None,
     }
 }
 
@@ -406,6 +407,7 @@ const fn write(
         input_schema,
         read_only: false,
         confirm: Some(confirm),
+        ask: None,
     }
 }
 

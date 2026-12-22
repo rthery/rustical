@@ -66,6 +66,7 @@ fn fake_atrium(dir: &Path) -> tokio::task::JoinHandle<()> {
                 }
                 AtriumRequest::Exchange { .. } => {
                     let grant = Grant {
+                        fresh: false,
                         user: user("ann").unwrap(),
                         revocation: 1,
                         mcp: None,

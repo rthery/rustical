@@ -54,6 +54,7 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
             match read_message::<AtriumRequest>(&mut stream).await.unwrap() {
                 AtriumRequest::Exchange { .. } => {
                     let grant = Grant {
+                        fresh: false,
                         user: romain(),
                         revocation: current.revocation,
                         mcp: None,
@@ -372,6 +373,39 @@ async fn cross_origin_frontend_posts_are_refused() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert_eq!(location(&res), "https://atrium.example/signout");
     assert!(set_cookie(&res, "__Host-diarium").ends_with('='));
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_ends_the_diarium_session() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    let page = |cookie: &str| get("/frontend/user/romain/calendar", Some(cookie));
+    let res = send(&ctx.app, page(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = body_text(res).await;
+    assert!(body.contains(r#"<form method="post" action="/auth/logout">"#));
+
+    let logout = |origin: &str, cookie: &str| {
+        Request::post("/auth/logout")
+            .header(header::HOST, "127.0.0.1:7105")
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = send(&ctx.app, logout("https://evil.example", &cookie)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(&ctx.app, page(&cookie)).await.status(), StatusCode::OK);
+
+    let res = send(&ctx.app, logout(ORIGIN, &cookie)).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&res), "https://atrium.example/signout");
+    let res = send(&ctx.app, page(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(location(&res).starts_with("/auth/login"));
+    atrium.abort();
     ctx.push.abort();
 }
 

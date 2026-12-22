@@ -153,13 +153,12 @@ impl Shell {
             format!("{} · in group {groups}", user.id)
         };
         let settings = self.account_url.as_ref().map(|u| format!("{u}/account"));
-        let signout = self.account_url.as_ref().map(|u| format!("{u}/signout"));
-        if let (Some(settings), Some(signout)) = (&settings, &signout) {
+        if let Some(settings) = &settings {
             page.account = Some(Account {
                 name: user.displayname.as_deref().unwrap_or(&user.id),
                 detail: &detail,
                 settings_url: settings,
-                signout_url: signout,
+                signout_url: "/auth/logout",
             });
         }
         let links = |class: &str| {
