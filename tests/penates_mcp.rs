@@ -2349,6 +2349,15 @@ async fn an_answer_to_an_invitation_from_a_group_calendar_is_recorded() {
     )
     .await;
     assert_eq!(got["attendees"][0]["status"], "ACCEPTED", "{got}");
+
+    // Such an event does not spoil an invitation that arrives with the same id.
+    ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("lunch-1", &uid),
+    );
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["open"][0]["answerable"], true, "{listed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

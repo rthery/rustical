@@ -1520,7 +1520,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .iter()
             .filter(|(_, (_, request))| !cancelled_since(&received, request))
             .filter_map(|((uid, ..), (r, request))| {
-                open_entry(r, request, stored.get(uid), taken.contains(uid), &me)
+                // A shared calendar's event is for answers only, as `invitation_respond`
+                // looks in the user's own.
+                let known = stored.get(uid).filter(|s| s.cal.principal == p.id);
+                open_entry(r, request, known, taken.contains(uid), &me)
             })
             .collect();
         listed.sort_by_key(|(start, _)| *start);
