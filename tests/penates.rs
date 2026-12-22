@@ -656,6 +656,17 @@ async fn nextcloud_login_flow_makes_a_penates_token() {
     );
     let res = send(&ctx.app, post_form(&page, Some(&cookie), "app_name=DAVx5")).await;
     assert_eq!(res.status(), StatusCode::OK);
+    let count = async || {
+        ctx.db()
+            .read(|c| -> penates_core::Result<i64> {
+                Ok(c.query_row("SELECT count(*) FROM app_token", [], |r| r.get(0))?)
+            })
+            .await
+    };
+    assert_eq!(count().await.unwrap(), 1, "made at approval");
+    let again = send(&ctx.app, post_form(&page, Some(&cookie), "app_name=DAVx5")).await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    assert_eq!(count().await.unwrap(), 1);
 
     let poll = Request::post(format!("/index.php/login/v2/poll/{flow}"))
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -667,7 +678,6 @@ async fn nextcloud_login_flow_makes_a_penates_token() {
     assert_eq!(json_str(&body, "loginName"), "romain");
     let password = json_str(&body, "appPassword");
 
-    // Inserted without a session: checked with Atrium on first use.
     assert_eq!(dav_status(&ctx, &password).await, StatusCode::MULTI_STATUS);
     let (name, checked) = ctx
         .db()
@@ -753,11 +763,70 @@ async fn pages_cannot_be_framed_and_flows_are_bounded() {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+        assert!(csp.starts_with("default-src 'self';"), "{uri}: {csp}");
+        assert!(!csp.contains("unsafe"), "{uri}: {csp}");
         assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
+    // The policy would block an inline style.
+    let page = send(&ctx.app, get("/frontend/assets/licenses.html", None)).await;
+    let page = body_text(page).await;
+    assert!(!page.contains("<style"), "inline style");
+    let css = send(&ctx.app, get("/frontend/assets/licenses.css", None)).await;
+    assert_eq!(css.status(), StatusCode::OK);
     // A flood does not lock out the next one.
     for _ in 0..2000 {
         send(&ctx.app, start()).await;
     }
     assert_eq!(send(&ctx.app, start()).await.status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deeply_nested_input_is_refused() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    let dav = |method: &str, uri: &str, body: String| {
+        Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(uri)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "text/calendar")
+            .header("Depth", "1")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let home = "/caldav/principal/romain/deep";
+    let res = send(&ctx.app, dav(
+            "MKCALENDAR",
+            home,
+            r#"<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns="DAV:"><set><prop><displayname>Deep</displayname></prop></set></c:mkcalendar>"#.into(),
+        )).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    const DEPTH: usize = 50_000;
+    let xml = format!(
+        r#"<c:calendar-query xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns="DAV:"><prop><getetag/></prop><c:filter>{}{}</c:filter></c:calendar-query>"#,
+        r#"<c:comp-filter name="VCALENDAR">"#.repeat(DEPTH),
+        "</c:comp-filter>".repeat(DEPTH)
+    );
+    let res = send(&ctx.app, dav("REPORT", home, xml)).await;
+    assert!(res.status().is_client_error(), "{}", res.status());
+    let unknown = format!(
+        r#"<propfind xmlns="DAV:"><prop>{}{}</prop></propfind>"#,
+        "<x>".repeat(DEPTH),
+        "</x>".repeat(DEPTH)
+    );
+    let res = send(&ctx.app, dav("PROPFIND", home, unknown)).await;
+    assert!(res.status().as_u16() < 500, "{}", res.status());
+    for name in ["VEVENT", "VALARM", "X-DEEP"] {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n{}{}END:VCALENDAR\r\n",
+            format!("BEGIN:{name}\r\nUID:deep\r\n").repeat(DEPTH),
+            format!("END:{name}\r\n").repeat(DEPTH)
+        );
+        let res = send(&ctx.app, dav("PUT", &format!("{home}/deep.ics"), ics)).await;
+        assert!(res.status().is_client_error(), "{name}: {}", res.status());
+    }
+    atrium.abort();
+    ctx.push.abort();
 }

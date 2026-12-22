@@ -26,7 +26,9 @@ use http::header::{
 use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
-use penates_core::http::{HttpConfig, client_ip, harden_with, normalize_origin, same_origin};
+use penates_core::http::{
+    HttpConfig, client_ip, csp_with_form_targets, harden_with, normalize_origin, same_origin,
+};
 use penates_core::mcp::McpServer;
 use penates_core::tokens::Limiter;
 use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
@@ -326,8 +328,8 @@ fn internal(e: impl std::fmt::Display) -> Response {
 }
 
 /// Pages a browser opens with the Atrium session: the frontend and the Nextcloud login form.
-/// Headers of the frontend and DAV answers, where core's hardening is not used: the
-/// frontend still has an inline script, which core's policy forbids.
+/// Headers of the frontend and DAV answers, with core's policy. The rest of core's
+/// hardening does not fit DAV.
 struct PageHeaders {
     csp: HeaderValue,
     https: bool,
@@ -335,10 +337,7 @@ struct PageHeaders {
 
 impl PageHeaders {
     fn new(atrium_url: &str, public_origin: &str) -> std::io::Result<Self> {
-        let atrium = atrium_url.trim_end_matches('/');
-        let csp = format!(
-            "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {atrium}"
-        );
+        let csp = csp_with_form_targets(&[atrium_url.trim_end_matches('/')]);
         Ok(Self {
             csp: HeaderValue::from_str(&csp).map_err(std::io::Error::other)?,
             https: public_origin.starts_with("https://"),

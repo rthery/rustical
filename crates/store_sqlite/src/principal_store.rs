@@ -1,3 +1,4 @@
+use crate::BEGIN_IMMEDIATE;
 use async_trait::async_trait;
 use password_hash::{CustomizedPasswordHasher, phc::Salt};
 use pbkdf2::Params;
@@ -71,6 +72,22 @@ impl std::fmt::Debug for SqlitePrincipalStore {
     }
 }
 
+/// Ends the push subscriptions to a principal's collections. They have no owner, so the
+/// other members lose theirs too: clients renew them.
+async fn end_push(tx: &mut sqlx::SqliteConnection, principal: &str) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM davpush_subscriptions WHERE topic IN (
+             SELECT push_topic FROM calendars WHERE principal = ?1
+             UNION SELECT push_topic FROM addressbooks WHERE principal = ?1
+             UNION SELECT push_topic FROM birthday_calendars WHERE principal = ?1)",
+    )
+    .bind(principal)
+    .execute(tx)
+    .await
+    .map_err(crate::Error::from)?;
+    Ok(())
+}
+
 #[async_trait]
 impl AuthenticationProvider for SqlitePrincipalStore {
     #[instrument]
@@ -118,10 +135,26 @@ impl AuthenticationProvider for SqlitePrincipalStore {
 
     #[instrument]
     async fn remove_principal(&self, id: &str) -> Result<(), Error> {
-        sqlx::query!(r#"DELETE FROM principals WHERE id = ?"#, id)
-            .execute(&self.db)
+        let mut tx = self
+            .db
+            .begin_with(BEGIN_IMMEDIATE)
             .await
             .map_err(crate::Error::from)?;
+        for group in sqlx::query_scalar("SELECT member_of FROM memberships WHERE principal = ?")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(crate::Error::from)?
+        {
+            let group: String = group;
+            end_push(&mut tx, &group).await?;
+        }
+        end_push(&mut tx, id).await?;
+        sqlx::query!(r#"DELETE FROM principals WHERE id = ?"#, id)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::Error::from)?;
+        tx.commit().await.map_err(crate::Error::from)?;
         Ok(())
     }
 
@@ -267,14 +300,21 @@ impl AuthenticationProvider for SqlitePrincipalStore {
 
     #[instrument]
     async fn remove_membership(&self, principal: &str, member_of: &str) -> Result<(), Error> {
+        let mut tx = self
+            .db
+            .begin_with(BEGIN_IMMEDIATE)
+            .await
+            .map_err(crate::Error::from)?;
         sqlx::query!(
             r#"DELETE FROM memberships WHERE (principal, member_of) = (?, ?)"#,
             principal,
             member_of
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(crate::Error::from)?;
+        end_push(&mut tx, member_of).await?;
+        tx.commit().await.map_err(crate::Error::from)?;
         Ok(())
     }
 

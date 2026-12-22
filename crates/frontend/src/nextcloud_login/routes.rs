@@ -76,12 +76,11 @@ pub struct NextcloudPollForm {
 }
 
 #[allow(clippy::significant_drop_tightening)]
-pub async fn post_nextcloud_poll<AP: AuthenticationProvider>(
+pub async fn post_nextcloud_poll(
     Extension(state): Extension<Arc<NextcloudFlows>>,
     Path(flow_id): Path<String>,
-    Extension(auth_provider): Extension<Arc<AP>>,
     Form(form): Form<NextcloudPollForm>,
-) -> Result<Response, rustical_store::Error> {
+) -> Response {
     let mut flows = state.flows.write().await;
 
     // Flows must not last longer than 10 minutes
@@ -89,24 +88,15 @@ pub async fn post_nextcloud_poll<AP: AuthenticationProvider>(
 
     if let Some(flow) = flows.get(&flow_id).cloned() {
         if flow.token != form.token {
-            return Ok(StatusCode::UNAUTHORIZED.into_response());
+            return StatusCode::UNAUTHORIZED.into_response();
         }
-        if let Some(response) = &flow.response {
-            auth_provider
-                .add_app_token(
-                    &response.login_name,
-                    flow.app_name.clone(),
-                    response.app_password.clone(),
-                )
-                .await?;
-            flows.remove(&flow_id);
-            Ok(Json(response).into_response())
-        } else {
-            // Not done yet, re-insert flow
-            Ok(StatusCode::NOT_FOUND.into_response())
-        }
+        let Some(response) = flow.response else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        flows.remove(&flow_id);
+        Json(response).into_response()
     } else {
-        Ok(StatusCode::UNAUTHORIZED.into_response())
+        StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
@@ -130,26 +120,36 @@ pub struct NextcloudAuthorizeForm {
     app_name: String,
 }
 
-#[instrument(skip(state, shell))]
-pub async fn post_nextcloud_flow(
+/// The app password is made here, in the session that approves it: signing out everywhere
+/// ends it even when the app has not fetched it yet.
+#[allow(clippy::significant_drop_tightening)]
+#[instrument(skip(state, shell, auth_provider))]
+pub async fn post_nextcloud_flow<AP: AuthenticationProvider>(
     shell: Shell,
     user: Principal,
     Extension(state): Extension<Arc<NextcloudFlows>>,
+    Extension(auth_provider): Extension<Arc<AP>>,
     Path(flow_id): Path<String>,
     TypedHeader(host): TypedHeader<Host>,
     Form(form): Form<NextcloudAuthorizeForm>,
-) -> Response {
-    if let Some(flow) = state.flows.write().await.get_mut(&flow_id)
+) -> Result<Response, rustical_store::Error> {
+    let mut flows = state.flows.write().await;
+    if let Some(flow) = flows.get_mut(&flow_id)
+        && flow.response.is_none()
         && Utc::now() - flow.created_at < Duration::minutes(10)
     {
+        let app_password = generate_app_token();
+        auth_provider
+            .add_app_token(&user.id, form.app_name.clone(), app_password.clone())
+            .await?;
         flow.app_name = form.app_name;
         flow.response = Some(NextcloudSuccessResponse {
             server: format!("https://{host}"),
             login_name: user.id.clone(),
-            app_password: generate_app_token(),
+            app_password,
         });
-        public::success(&shell, &user, &flow.app_name)
+        Ok(public::success(&shell, &user, &flow.app_name))
     } else {
-        public::expired(&shell)
+        Ok(public::expired(&shell))
     }
 }

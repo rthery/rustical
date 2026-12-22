@@ -152,4 +152,66 @@ mod tests {
         assert_eq!(tokens[0].name, "old");
         assert_eq!(tokens[0].last_used, None);
     }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_push_ends_with_access(
+        #[from(test_store_context)]
+        #[future]
+        context: TestStoreContext,
+    ) {
+        let context = context.await;
+        let store = &context.principal_store;
+        for (sql, id) in [
+            (
+                "INSERT INTO principals (id, principal_type) VALUES (?, 'group')",
+                "family",
+            ),
+            (
+                "INSERT INTO principals (id, principal_type) VALUES (?, 'group')",
+                "club",
+            ),
+            (
+                "INSERT INTO calendars (principal, id, push_topic, comp_event, comp_todo, comp_journal) VALUES (?1, 'c', ?1 || '-cal', 1, 0, 0)",
+                "family",
+            ),
+            (
+                "INSERT INTO addressbooks (principal, id, push_topic) VALUES (?1, 'b', ?1 || '-book')",
+                "family",
+            ),
+            (
+                "INSERT INTO calendars (principal, id, push_topic, comp_event, comp_todo, comp_journal) VALUES (?1, 'c', ?1 || '-cal', 1, 0, 0)",
+                "club",
+            ),
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&context.db)
+                .await
+                .unwrap();
+        }
+        let subscribe = async || {
+            for topic in ["family-cal", "family-book", "club-cal"] {
+                sqlx::query("INSERT OR REPLACE INTO davpush_subscriptions VALUES (?1, ?1, '2099-01-01 00:00:00', 'https://push.example', 'k', 'p256dh', 's')")
+                    .bind(topic)
+                    .execute(&context.db)
+                    .await
+                    .unwrap();
+            }
+        };
+        let left = async || -> Vec<String> {
+            sqlx::query_scalar("SELECT topic FROM davpush_subscriptions ORDER BY topic")
+                .fetch_all(&context.db)
+                .await
+                .unwrap()
+        };
+        store.add_membership("user", "family").await.unwrap();
+        store.add_membership("user", "club").await.unwrap();
+        subscribe().await;
+        store.remove_membership("user", "family").await.unwrap();
+        assert_eq!(left().await, ["club-cal"]);
+        subscribe().await;
+        store.remove_principal("user").await.unwrap();
+        assert_eq!(left().await, ["family-book", "family-cal"]);
+    }
 }

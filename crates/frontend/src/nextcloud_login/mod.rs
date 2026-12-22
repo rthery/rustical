@@ -50,10 +50,10 @@ pub fn nextcloud_login_router<AP: AuthenticationProvider>(auth_provider: Arc<AP>
     let nextcloud_flows = Arc::new(NextcloudFlows::default());
 
     Router::new()
-        .route("/poll/{flow}", post(post_nextcloud_poll::<AP>))
+        .route("/poll/{flow}", post(post_nextcloud_poll))
         .route(
             "/flow/{flow}",
-            get(get_nextcloud_flow).post(post_nextcloud_flow),
+            get(get_nextcloud_flow).post(post_nextcloud_flow::<AP>),
         )
         .route("/", post(post_nextcloud_login))
         .layer(Extension(nextcloud_flows))
