@@ -117,7 +117,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             read(
                 "events_list",
                 "List events",
-                "Events overlapping a time range (at most 92 days), recurring events expanded to their occurrences, earliest first. Times are RFC 3339; all-day events give dates, `end` being the last day.",
+                "What the user has planned: events overlapping a time range (at most 92 days), recurring events expanded to their occurrences, earliest first. Leave `calendar_ids` out to read every calendar. Times are RFC 3339; all-day events give dates, `end` being the last day.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -147,7 +147,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             read(
                 "events_search",
                 "Search events",
-                "Events whose title, location or description hold every word of the query. With a range (at most 366 days), the matching occurrences in it; without, one entry per event at its first start.",
+                "Events whose title, location or description hold every word of the query. Finds when something is. Leave `calendar_ids` out, and `start` and `end` too unless the user names a period: every event is then searched, one entry each at its first start. With a range (at most 366 days), the matching occurrences in it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -207,7 +207,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "event_create",
                 "Create an event",
-                "Creates an event. Timed events take RFC 3339 `start` and `end`; all-day events set `all_day` and take dates (YYYY-MM-DD), `end` being the last day (default `start`). `rrule` is an iCalendar RRULE such as FREQ=WEEKLY;BYDAY=MO. With `attendees`, the user is the organizer. Nothing is mailed to them.",
+                "Creates an event. Timed events take RFC 3339 `start` and `end`; all-day events set `all_day` and take dates (YYYY-MM-DD), `end` being the last day (default `start`). `rrule` is an iCalendar RRULE such as FREQ=WEEKLY;BYDAY=MO. `attendees` are the guests' email addresses, from contacts_search; the user is then the organizer. Nothing is mailed to them.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -665,13 +665,30 @@ fn words(query: &str) -> Result<Vec<String>, ToolError> {
     Ok(words)
 }
 
-fn instant_arg(value: &str, field: &str) -> Result<DateTime<Utc>, ToolError> {
+/// An RFC 3339 instant. A time without its offset, as small models write it, is one of the
+/// calendar's time zone.
+fn instant_arg(
+    value: &str,
+    field: &str,
+    tz: Option<chrono_tz::Tz>,
+) -> Result<DateTime<Utc>, ToolError> {
     if value.len() > MAX_TIME {
         return Err(invalid(format!("{field} is too long")));
     }
-    DateTime::parse_from_rfc3339(value.trim())
+    let value = value.trim();
+    let local = || {
+        let local = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok()?;
+        Some(
+            tz?.from_local_datetime(&local)
+                .earliest()?
+                .with_timezone(&Utc),
+        )
+    };
+    DateTime::parse_from_rfc3339(value)
+        .ok()
         .map(|t| t.with_timezone(&Utc))
-        .map_err(|_| {
+        .or_else(local)
+        .ok_or_else(|| {
             invalid(format!(
                 "{field} must be an RFC 3339 date-time such as 2026-03-01T09:00:00+01:00"
             ))
@@ -690,8 +707,12 @@ fn range_arg(
     start: &str,
     end: &str,
     max_days: i64,
+    tz: Option<chrono_tz::Tz>,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), ToolError> {
-    let (start, end) = (instant_arg(start, "start")?, instant_arg(end, "end")?);
+    let (start, end) = (
+        instant_arg(start, "start", tz)?,
+        instant_arg(end, "end", tz)?,
+    );
     if end <= start {
         return Err(invalid("end must be after start"));
     }
@@ -699,6 +720,11 @@ fn range_arg(
         return Err(invalid(format!("the range is longer than {max_days} days")));
     }
     Ok((start, end))
+}
+
+/// The time zone of a time that comes without one.
+fn first_tz(cals: &[Calendar]) -> Option<chrono_tz::Tz> {
+    cals.iter().find_map(Calendar::get_timezone)
 }
 
 fn escape(value: &str) -> String {
@@ -1568,7 +1594,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 }
                 let mut out: Vec<Calendar> = Vec::with_capacity(ids.len());
                 for id in ids {
-                    let cal = self.calendar(p, id).await?;
+                    let cal = self.calendar(p, id).await.map_err(|e| match e {
+                        ToolError::NotFound => {
+                            invalid("no such calendar: leave calendar_ids out to read all of them")
+                        }
+                        e => e,
+                    })?;
                     if !out
                         .iter()
                         .any(|c| c.principal == cal.principal && c.id == cal.id)
@@ -1760,9 +1791,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
         let a: RangeArgs = args(arguments)?;
-        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS)?;
         let p = self.principal(caller).await?;
         let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
+        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, first_tz(&cals))?;
         let mut found = Vec::new();
         self.occurrences(&cals, start, end, |cal, master, occ, s, recurring| {
             found.push(listed(cal, master, occ, s, recurring));
@@ -1798,13 +1829,18 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     ) -> Result<ToolOutput, ToolError> {
         let a: SearchArgs = args(arguments)?;
         let words = words(&a.query)?;
+        let p = self.principal(caller).await?;
+        let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
         let range = match (&a.start, &a.end) {
-            (Some(start), Some(end)) => Some(range_arg(start, end, MAX_SEARCH_RANGE_DAYS)?),
+            (Some(start), Some(end)) => Some(range_arg(
+                start,
+                end,
+                MAX_SEARCH_RANGE_DAYS,
+                first_tz(&cals),
+            )?),
             (None, None) => None,
             _ => return Err(invalid("give both start and end, or neither")),
         };
-        let p = self.principal(caller).await?;
-        let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
         let mut found = Vec::new();
         if let Some((start, end)) = range {
             self.occurrences(&cals, start, end, |cal, master, occ, s, recurring| {
@@ -1844,9 +1880,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
         let a: FreeBusyArgs = args(arguments)?;
-        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS)?;
         let p = self.principal(caller).await?;
         let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
+        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, first_tz(&cals))?;
         let mut intervals = Vec::new();
         self.occurrences(&cals, start, end, |_, _, occ, s, _| {
             if busy(occ) {
@@ -1952,6 +1988,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         if title.is_empty() {
             return Err(invalid("title must not be empty"));
         }
+        let p = self.principal(caller).await?;
+        let cal = self.writable_calendar(&p, &a.calendar_id).await?;
         let when = if a.all_day {
             let first = date_arg(&a.start, "start")?;
             let last = a
@@ -1966,7 +2004,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 .end
                 .as_deref()
                 .ok_or_else(|| invalid("a timed event needs end"))?;
-            When::Timed(instant_arg(&a.start, "start")?, instant_arg(end, "end")?)
+            When::Timed(
+                instant_arg(&a.start, "start", cal.get_timezone())?,
+                instant_arg(end, "end", cal.get_timezone())?,
+            )
         };
         when.check()?;
         let location = a
@@ -1981,8 +2022,6 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .transpose()?;
         let rrule = a.rrule.as_deref().map(rrule_arg).transpose()?;
         let guests = invitations::guest_addresses(&a.attendees)?;
-        let p = self.principal(caller).await?;
-        let cal = self.writable_calendar(&p, &a.calendar_id).await?;
         let uid = uuid::Uuid::new_v4().to_string();
         let now = stamp();
         let mut lines = vec![
@@ -2092,11 +2131,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 let new_start = a
                     .start
                     .as_deref()
-                    .map(|s| instant_arg(s, "start"))
+                    .map(|s| instant_arg(s, "start", cal_tz))
                     .transpose()?
                     .unwrap_or(current.start);
                 let new_end = match a.end.as_deref() {
-                    Some(e) => instant_arg(e, "end")?,
+                    Some(e) => instant_arg(e, "end", cal_tz)?,
                     None => new_start + (current.end - current.start),
                 };
                 When::Timed(new_start, new_end)
@@ -2371,12 +2410,31 @@ mod tests {
     }
 
     #[test]
+    fn a_time_without_its_offset_is_the_calendars() {
+        let at = |value, tz| instant_arg(value, "start", tz).map(|t| t.to_rfc3339());
+        let paris = Some(chrono_tz::Europe::Paris);
+        assert_eq!(
+            at("2026-12-28T00:00:00", paris).unwrap(),
+            "2026-12-27T23:00:00+00:00"
+        );
+        assert_eq!(
+            at("2026-12-28T00:00:00Z", paris).unwrap(),
+            "2026-12-28T00:00:00+00:00"
+        );
+        assert!(at("2026-12-28T00:00:00", None).is_err());
+        // The hour the clocks skip.
+        assert!(at("2026-03-29T02:30:00", paris).is_err());
+        assert!(at("2026-12-28", paris).is_err());
+    }
+
+    #[test]
     fn ranges_are_capped() {
         assert!(
             range_arg(
                 "2026-01-01T00:00:00Z",
                 "2026-04-02T00:00:00Z",
-                MAX_RANGE_DAYS
+                MAX_RANGE_DAYS,
+                None
             )
             .is_ok()
         );
@@ -2384,7 +2442,8 @@ mod tests {
             range_arg(
                 "2026-01-01T00:00:00Z",
                 "2026-04-03T00:00:01Z",
-                MAX_RANGE_DAYS
+                MAX_RANGE_DAYS,
+                None
             )
             .is_err()
         );
@@ -2392,7 +2451,8 @@ mod tests {
             range_arg(
                 "2026-01-02T00:00:00Z",
                 "2026-01-01T00:00:00Z",
-                MAX_RANGE_DAYS
+                MAX_RANGE_DAYS,
+                None
             )
             .is_err()
         );

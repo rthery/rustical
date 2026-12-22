@@ -522,6 +522,8 @@ async fn users_see_only_their_own_and_shared_collections() {
     let events = ok(a, "ann", "events_list", range.clone()).await;
     assert_eq!(titles(&events["events"]), ["Ann work", "Ann call"]);
     let not_found = Err("not found".to_owned());
+    let no_calendar =
+        Err("no such calendar: leave calendar_ids out to read all of them".to_owned());
     assert_eq!(
         call(
             a,
@@ -540,7 +542,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             json!({"start": JANUARY.0, "end": JANUARY.1, "calendar_ids": ["bob/private"]})
         )
         .await,
-        not_found
+        no_calendar
     );
     let found = ok(a, "ann", "events_search", json!({"query": "secret"})).await;
     assert_eq!(found["events"], json!([]));
@@ -552,7 +554,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             json!({"query": "secret", "calendar_ids": ["bob/private"]})
         )
         .await,
-        not_found
+        no_calendar
     );
     assert_eq!(
         call(
@@ -562,7 +564,7 @@ async fn users_see_only_their_own_and_shared_collections() {
             json!({"start": JANUARY.0, "end": JANUARY.1, "calendar_ids": ["bob/private"]})
         )
         .await,
-        not_found
+        no_calendar
     );
     let busy = ok(a, "ann", "free_busy", range.clone()).await;
     assert_eq!(
