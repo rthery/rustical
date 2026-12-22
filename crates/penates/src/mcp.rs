@@ -229,7 +229,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "event_update",
                 "Update an event",
-                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. `attendees` replaces the guest list of an event the user organizes. Nothing is mailed: added guests are told with invitation_send, removed guests are not told and can no longer be. Single occurrences cannot be edited.",
+                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. `attendees` replaces the guest list of an event the user organizes. Nothing is mailed: added guests are told with invitation_send, removed guests are not told: those already mailed are listed as `uninvited`, and invitation_send with kind cancellation tells them. Single occurrences cannot be edited.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -354,7 +354,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "invitation_send",
                 "Send an invitation",
-                "Mails an event of the user to its guests: `kind` invitation for a planned event (again after a change), cancellation for a deleted or cancelled one. The user must be its organizer. Title, start, end, location, description and repeats (has an rrule) are those of event_get, recipients are guests of the event. Changing an event sends nothing by itself.",
+                "Mails an event of the user to its guests: `kind` invitation for a planned event (again after a change), cancellation for a deleted or cancelled one. The user must be its organizer. Title, start, end, location, description and repeats (has an rrule) are those of event_get, recipients are guests of the event, or, for a cancellation that goes to them alone, addresses its `uninvited` lists. Changing an event sends nothing by itself.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1027,6 +1027,19 @@ fn event_detail(cal: &Calendar, ev: &IcalEvent, overrides: usize) -> Value {
         .iter()
         .map(|l| person(l))
         .collect();
+    let mailed = ev.get_named_content_line(invitations::INVITED);
+    let uninvited: Vec<&str> = mailed
+        .iter()
+        .filter(|l| l.params.get_param(invitations::UNINVITED).is_none())
+        .filter_map(|l| l.value.strip_prefix("mailto:"))
+        .filter(|a| {
+            !ev.get_named_content_line("ATTENDEE").iter().any(|g| {
+                g.value
+                    .get(7..)
+                    .is_some_and(|g| g.trim().eq_ignore_ascii_case(a))
+            })
+        })
+        .collect();
     let alarms: Vec<Value> = ev
         .alarms
         .iter()
@@ -1043,7 +1056,7 @@ fn event_detail(cal: &Calendar, ev: &IcalEvent, overrides: usize) -> Value {
         .iter()
         .map(|l| l.value.clone())
         .collect();
-    json!({
+    let mut out = json!({
         "uid": ev.get_uid(),
         "calendar_id": calendar_id(cal),
         "title": ev.summary.as_ref().map(|s| unescape(&s.0)),
@@ -1062,7 +1075,11 @@ fn event_detail(cal: &Calendar, ev: &IcalEvent, overrides: usize) -> Value {
         "alarms": alarms,
         "rrule": if rrule.is_empty() { Value::Null } else { Value::String(rrule.join("\n")) },
         "edited_occurrences": edited(ev, overrides),
-    })
+    });
+    if !uninvited.is_empty() {
+        out["uninvited"] = json!(uninvited);
+    }
+    out
 }
 
 fn text_matches(words: &[String], haystack: &str) -> bool {
@@ -1387,6 +1404,7 @@ fn guest_lines(
 ) -> Result<(Vec<ContentLine>, bool), ToolError> {
     let mut depth = 0usize;
     let mut organized = false;
+    let mut mailed = false;
     let mut current = Vec::new();
     for l in event {
         match l.name.to_ascii_uppercase().as_str() {
@@ -1401,11 +1419,13 @@ fn guest_lines(
                 organized = true;
             }
             "ATTENDEE" if depth == 0 => current.push((invitations::address(l), l)),
+            invitations::INVITED if depth == 0 => mailed = true,
             _ => {}
         }
     }
     if guests.is_empty() {
-        return Ok((Vec::new(), true));
+        // Someone mailed can still be sent a cancellation, which the organizer signs.
+        return Ok((Vec::new(), !mailed));
     }
     let mut lines: Vec<ContentLine> = current
         .iter()

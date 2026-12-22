@@ -1875,10 +1875,9 @@ async fn guests_are_stored_without_a_mail() {
 
     ok(a, "ann", "event_update", change(json!([]))).await;
     let stored = ctx.stored(&uid).await;
-    assert!(
-        !stored.contains("ATTENDEE") && !stored.contains("ORGANIZER"),
-        "{stored}"
-    );
+    assert!(!stored.contains("ATTENDEE"), "{stored}");
+    // Both were mailed: the organizer stays, to cancel.
+    assert!(stored.contains("ORGANIZER"), "{stored}");
     assert_eq!(ctx.sent().len(), 1);
 
     // Someone else's event keeps its guests.
@@ -2204,4 +2203,118 @@ async fn a_list_missing_some_mail_says_so() {
         partial["note"].as_str().unwrap().contains("may be missing"),
         "{partial}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_guest_who_was_mailed_can_be_sent_a_cancellation() {
+    let ctx = setup().await;
+    let _cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let made = ok(
+        a,
+        "ann",
+        "event_create",
+        json!({"calendar_id": "ann/home", "title": "Party", "start": "2035-06-12T20:00:00+02:00",
+               "end": "2035-06-12T22:00:00+02:00",
+               "attendees": ["bob@example.net", "cyd@example.net"]}),
+    )
+    .await;
+    let uid = made["uid"].as_str().unwrap().to_owned();
+    let change = |change: Value| {
+        let mut args = json!({"calendar_id": "ann/home", "uid": uid, "current_title": "Party"});
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let send = |kind: &str, location: &str, to: Value| {
+        json!({"calendar_id": "ann/home", "uid": uid, "kind": kind, "title": "Party",
+               "start": "2035-06-12T20:00:00+02:00", "end": "2035-06-12T22:00:00+02:00",
+               "location": location, "recipients": to})
+    };
+    // Cyd is never mailed, Bob is.
+    ok(
+        a,
+        "ann",
+        "invitation_send",
+        send("invitation", "", json!(["bob@example.net"])),
+    )
+    .await;
+    let update = change(json!({"attendees": ["dan@example.net"], "location": "Secret bar"}));
+    let updated = ok(a, "ann", "event_update", update).await;
+    assert_eq!(updated["uninvited"], json!(["bob@example.net"]));
+    assert_eq!(ctx.sent().len(), 1);
+
+    for (kind, to, why) in [
+        ("cancellation", json!(["cyd@example.net"]), "still planned"),
+        (
+            "invitation",
+            json!(["bob@example.net"]),
+            "removed from the guests",
+        ),
+        (
+            "cancellation",
+            json!(["bob@example.net", "dan@example.net"]),
+            "still planned",
+        ),
+        (
+            "invitation",
+            json!(["dan@example.net", "bob@example.net"]),
+            "cancellation alone",
+        ),
+    ] {
+        let refused = call(a, "ann", "invitation_send", send(kind, "Secret bar", to))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(ctx.sent().len(), 1);
+
+    let to = json!(["bob@example.net"]);
+    ok(
+        a,
+        "ann",
+        "invitation_send",
+        send("cancellation", "Secret bar", to.clone()),
+    )
+    .await;
+    let mail = ctx.sent().remove(1);
+    assert_eq!(mail["method"], "CANCEL");
+    assert_eq!(mail["recipients"], to);
+    let ics = mail["ics"].as_str().unwrap();
+    assert!(
+        ics.contains("STATUS:CANCELLED") && ics.contains("mailto:bob@"),
+        "{ics}"
+    );
+    assert!(
+        !ics.contains("dan@") && !ics.contains("Secret bar"),
+        "{ics}"
+    );
+    let got = ok(
+        a,
+        "ann",
+        "event_get",
+        json!({"calendar_id": "ann/home", "uid": uid}),
+    )
+    .await;
+    assert_eq!(got.get("uninvited"), None);
+    assert_ne!(got["status"], "CANCELLED");
+
+    // Invited again, Bob gets a later version than the cancellation.
+    ok(
+        a,
+        "ann",
+        "event_update",
+        change(json!({"attendees": ["bob@example.net"]})),
+    )
+    .await;
+    let again = send("invitation", "Secret bar", to.clone());
+    ok(a, "ann", "invitation_send", again).await;
+    let sequence = |mail: &Value| {
+        let ics = mail["ics"].as_str().unwrap();
+        let at = ics.find("\r\nSEQUENCE:").unwrap() + "\r\nSEQUENCE:".len();
+        ics[at..].lines().next().unwrap().parse::<u32>().unwrap()
+    };
+    let mails = ctx.sent().clone();
+    assert!(sequence(&mails[2]) > sequence(&mails[1]), "{mails:?}");
 }
