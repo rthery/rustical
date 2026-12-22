@@ -1244,6 +1244,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .map_err(store_err)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn invitation_respond(
         &self,
         caller: &McpCaller,
