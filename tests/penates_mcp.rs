@@ -1723,6 +1723,64 @@ async fn an_invitation_does_not_replace_the_trash() {
         .unwrap_err();
     assert!(refused.contains("the trash"), "{refused}");
     assert_eq!(ctx.sent().len(), 0);
+
+    // The trashed event is found by its uid, whatever a phone named it.
+    ok(a, "ann", "invitation_send", dinner("cancellation", &json!({}))).await;
+    assert_eq!(ctx.sent()[0]["method"], "CANCEL");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_card_names_every_changed_date() {
+    let ctx = setup().await;
+    ctx.ann().await;
+    let a = &ctx.app;
+    let date = |day: &str, title: &str, status: &str| {
+        let event = LUNCH
+            .split_once("BEGIN:VEVENT\r\n")
+            .unwrap()
+            .1
+            .split_once("END:VCALENDAR")
+            .unwrap()
+            .0
+            .replace("20350701T100000Z", &format!("2035{day}T140000Z"))
+            .replace("20350701T110000Z", &format!("2035{day}T150000Z"))
+            .replace("SUMMARY:Lunch", &format!("SUMMARY:{title}{status}"))
+            .replace(
+                "SEQUENCE:0",
+                &format!("SEQUENCE:1\r\nRECURRENCE-ID:2035{day}T100000Z"),
+            );
+        format!("BEGIN:VEVENT\r\n{event}")
+    };
+    let head = LUNCH.split_once("BEGIN:VEVENT").unwrap().0;
+    let mail = format!(
+        "{head}{}{}END:VCALENDAR\r\n",
+        date("0708", "Lunch", ""),
+        date("0715", "Pay me", "\r\nSTATUS:CANCELLED"),
+    );
+    let id = ctx.receive("bob@example.net", "REQUEST", &mail);
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    let entry = &listed["open"][0];
+    let dates = entry["changed_dates"].as_array().unwrap();
+    assert_eq!(dates.len(), 2, "{listed}");
+    let second = dates[1].as_str().unwrap();
+    for part in ["2035-07-15", "Pay me", "14:00", "15:00", "cancelled"] {
+        assert!(second.contains(part), "{part} missing in {second}");
+    }
+
+    let mut args = respond(&id, "accepted");
+    for field in ["title", "start", "end", "repeats", "edited_occurrences"] {
+        args[field] = entry[field].clone();
+    }
+    args["location"] = entry["location"].clone();
+    args["changed_dates"] = json!([dates[0]]);
+    let refused = call(a, "ann", "invitation_respond", args.clone())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("changed_dates must be"), "{refused}");
+    assert_eq!(ctx.sent().len(), 0);
+    args["changed_dates"] = entry["changed_dates"].clone();
+    ok(a, "ann", "invitation_respond", args).await;
+    assert_eq!(ctx.sent().len(), 1);
 }
 
 const DINNER_REF: &str = "Dinner, at home";
@@ -1903,6 +1961,12 @@ async fn one_date_of_a_series_can_be_answered() {
         "{refused}"
     );
     args["edited_occurrences"] = json!(1);
+    // Every changed date is part of it too.
+    let refused = call(a, "ann", "invitation_respond", args.clone())
+        .await
+        .unwrap_err();
+    assert!(refused.contains("changed_dates must be"), "{refused}");
+    args["changed_dates"] = listed["open"][0]["changed_dates"].clone();
     ok(a, "ann", "invitation_respond", args).await;
     let reply = ctx.sent()[1]["ics"].as_str().unwrap().to_owned();
     assert!(reply.contains("RECURRENCE-ID:20350708T100000Z"), "{reply}");
@@ -1997,6 +2061,10 @@ async fn a_date_answered_first_does_not_hide_its_series() {
     args["start"] = json!("2035-07-08T14:00:00Z");
     args["end"] = json!("2035-07-08T14:30:00Z");
     args["edited_occurrences"] = json!(1);
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    let open = listed["open"].as_array().unwrap();
+    let single = open.iter().find(|e| e["id"] == date.as_str()).unwrap();
+    args["changed_dates"] = single["changed_dates"].clone();
     ok(a, "ann", "invitation_respond", args).await;
     let listed = ok(a, "ann", "invitations_list", json!({})).await;
     assert_eq!(listed["open"].as_array().unwrap().len(), 1, "{listed}");

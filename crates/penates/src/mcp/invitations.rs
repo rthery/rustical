@@ -4,6 +4,7 @@
 //! untrusted, and so is the sender of the mail that carried them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::ErrorKind;
 
 use penates_core::peer;
@@ -16,7 +17,7 @@ use super::{
     Deserialize, IcalEvent, MAX_TITLE, McpCaller, PRODID, Principal, Span, TimeDelta, ToolError,
     ToolOutput, Tools, Utc, Value, args, calendar_id, check_edited, date_arg, edited, generate,
     holds_events, id_arg, import_event, invalid, is_recurring, json, line, parse_lines, span,
-    span_fields, stamp, store_err, unescape, value_tz,
+    span_fields, stamp, store_err, unescape, value_tz, fmt_value, raw_prop,
 };
 
 const NUNTIUM: &str = "nuntium";
@@ -26,7 +27,7 @@ const DEFAULT_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 180;
 /// Of a calendar from the mail.
 const MAX_LINES: usize = 5000;
-const MAX_EVENTS: usize = 50;
+pub(super) const MAX_EVENTS: usize = 50;
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
 /// Next to it: the times that answer was for.
@@ -197,6 +198,8 @@ struct RespondArgs {
     repeats: bool,
     #[serde(default)]
     edited_occurrences: usize,
+    #[serde(default)]
+    changed_dates: Vec<String>,
     organizer: String,
     sent_by: String,
 }
@@ -609,6 +612,34 @@ impl Shown<'_> {
     }
 }
 
+/// Each date of a series that differs from it, as the approval card shows it.
+fn changed_dates(
+    master: &IcalEvent,
+    overrides: &[IcalEvent],
+    cal_tz: Option<chrono_tz::Tz>,
+) -> Vec<String> {
+    let mut dates: Vec<(chrono::DateTime<Utc>, String)> = std::iter::once(master)
+        .chain(overrides)
+        .filter_map(|ev| {
+            let id = ev.get_recurid()?;
+            let shown = value_tz(&ev.dtstart.0).or(cal_tz);
+            let date = fmt_value(&id.0, cal_tz, shown);
+            let (s, start, end, _) = times(ev, cal_tz);
+            let title = ev.summary.as_ref().map_or_default(|v| short(&v.0));
+            let mut line = format!("{date}: {title}, {start} to {end}");
+            if let Some(location) = raw_prop(ev, "LOCATION").filter(|l| !l.is_empty()) {
+                let _ = write!(line, ", {}", short(&location));
+            }
+            if raw_prop(ev, "STATUS").is_some_and(|v| v.eq_ignore_ascii_case("CANCELLED")) {
+                line.push_str(", cancelled");
+            }
+            Some((s.start, line))
+        })
+        .collect();
+    dates.sort_unstable();
+    dates.into_iter().map(|(_, line)| line).collect()
+}
+
 /// An invitation the user can answer.
 struct Request {
     calendar: Parsed,
@@ -941,25 +972,54 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         Ok(out)
     }
 
-    /// The event `uid`, or its copy in the calendar's trash (`true`).
+    /// The object holding `uid`, trashed ones included: its id and text. The store keeps one
+    /// object per UID, whatever its id (phones pick their own).
+    async fn stored_object(
+        &self,
+        cal: &Calendar,
+        uid: &str,
+    ) -> Result<Option<(String, String)>, ToolError> {
+        let key = (cal.principal.clone(), cal.id.clone(), uid.to_owned());
+        Ok(self
+            .penates
+            .db
+            .read(move |c| -> penates_core::Result<_> {
+                let mut found = c.prepare_cached(
+                    "SELECT id, ics FROM calendarobjects
+                     WHERE principal = ?1 AND cal_id = ?2 AND uid = ?3",
+                )?;
+                let mut rows = found.query(key)?;
+                Ok(match rows.next()? {
+                    Some(r) => Some((r.get(0)?, r.get(1)?)),
+                    None => None,
+                })
+            })
+            .await?)
+    }
+
+    /// The event `uid` and its object id, or its copy in the calendar's trash (`true`).
     async fn event_or_deleted(
         &self,
         cal: &Calendar,
         uid: &str,
-    ) -> Result<(CalendarObject, bool), ToolError> {
+    ) -> Result<(String, CalendarObject, bool), ToolError> {
         match self.find_event(cal, uid).await {
-            Ok((_, object)) => return Ok((object, false)),
+            Ok((id, object)) => return Ok((id, object, false)),
             Err(ToolError::NotFound) => {}
             Err(e) => return Err(e),
         }
+        let (id, _) = self
+            .stored_object(cal, uid)
+            .await?
+            .ok_or(ToolError::NotFound)?;
         let object = self
             .cal
-            .get_object(&cal.principal, &cal.id, uid, true)
+            .get_object(&cal.principal, &cal.id, &id, true)
             .await
             .map_err(store_err)?;
         let event =
             object.get_uid() == uid && object.get_object_type() == CalendarObjectType::Event;
-        event.then_some((object, true)).ok_or(ToolError::NotFound)
+        event.then_some((id, object, true)).ok_or(ToolError::NotFound)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -983,7 +1043,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         }
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
-        let (object, deleted) = self.event_or_deleted(&cal, uid).await?;
+        let (object_id, object, deleted) = self.event_or_deleted(&cal, uid).await?;
         let mut calendar = Parsed::read_own(object.get_ics())
             .ok_or_else(|| invalid("this event cannot be read"))?;
         let master = calendar.master().ok_or(ToolError::NotFound)?;
@@ -1068,7 +1128,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         let sent = self.send_itip(caller.user.id, &message).await?;
         // The guests' calendars compare the next mail with this one.
-        if let Err(e) = self.save_sent(&cal, uid, &object, deleted, &calendar).await {
+        if let Err(e) = self.save_sent(&cal, &object_id, &object, deleted, &calendar).await {
             tracing::warn!(error = ?e, user = caller.user.id, "sent event not updated");
         }
         tracing::info!(
@@ -1090,7 +1150,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     async fn save_sent(
         &self,
         cal: &Calendar,
-        uid: &str,
+        object_id: &str,
         object: &CalendarObject,
         deleted: bool,
         calendar: &Parsed,
@@ -1103,16 +1163,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         if new == generate(&parse_lines(old)) {
             return Ok(());
         }
-        let object_id = if deleted {
-            uid.to_owned()
-        } else {
-            self.find_event(cal, uid).await?.0
-        };
         self.cal
             .replace_object(
                 &cal.principal,
                 &cal.id,
-                &object_id,
+                object_id,
                 import_event(&new)?,
                 old,
                 deleted,
@@ -1327,22 +1382,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     ) -> Result<(String, bool), ToolError> {
         let uid = request.calendar.uid();
         let own_id = penates_core::b64url(&penates_core::sha256(uid));
-        let key = (cal.principal.clone(), cal.id.clone(), uid.to_owned());
-        let trashed: Option<(String, String)> = self
-            .penates
-            .db
-            .read(move |c| -> penates_core::Result<_> {
-                let mut found = c.prepare_cached(
-                    "SELECT id, ics FROM calendarobjects
-                     WHERE principal = ?1 AND cal_id = ?2 AND uid = ?3",
-                )?;
-                let mut rows = found.query(key)?;
-                Ok(match rows.next()? {
-                    Some(r) => Some((r.get(0)?, r.get(1)?)),
-                    None => None,
-                })
-            })
-            .await?;
+        let trashed = self.stored_object(cal, uid).await?;
         if let Some((id, ics)) = trashed {
             if request.occurrences_only() {
                 return Err(invalid(
@@ -1450,6 +1490,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             edited_occurrences: a.edited_occurrences,
         }
         .check(master, &request.object, shown_tz)?;
+        let (first, overrides) = typed(&request.object).ok_or(ToolError::NotFound)?;
+        let dates = changed_dates(first, overrides, shown_tz);
+        if a.changed_dates != dates {
+            return Err(invalid(format!(
+                "changed_dates must be the invitation's: {}",
+                json!(dates)
+            )));
+        }
         if plain_address(&a.sent_by).as_ref() != Some(&request.sender) {
             return Err(invalid(format!(
                 "sent_by must be the invitation's: {}",
@@ -1604,6 +1652,7 @@ fn open_entry(
             "changes_event_in": known.filter(|_| !foreign).map(|s| calendar_id(&s.cal)),
             "edited_occurrences": edited(master, overrides.len()),
             "only_dates": request.only_dates(),
+            "changed_dates": changed_dates(master, overrides, known.and_then(|s| s.cal.get_timezone())),
             "verified": received.from_verified,
             "answerable": !foreign,
         }),
