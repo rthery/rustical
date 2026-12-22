@@ -120,8 +120,8 @@ pub struct NextcloudAuthorizeForm {
     app_name: String,
 }
 
-/// The app password is made here, in the session that approves it: signing out everywhere
-/// ends it even when the app has not fetched it yet.
+/// The app password is made here, while the approving session is live: it is listed under
+/// Devices and can be revoked even before the app fetches it.
 #[allow(clippy::significant_drop_tightening)]
 #[instrument(skip(state, shell, auth_provider))]
 pub async fn post_nextcloud_flow<AP: AuthenticationProvider>(
