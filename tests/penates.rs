@@ -755,9 +755,9 @@ async fn pages_cannot_be_framed_and_flows_are_bounded() {
         assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
         assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
-    for _ in 0..199 {
+    // A flood does not lock out the next one.
+    for _ in 0..2000 {
         send(&ctx.app, start()).await;
     }
-    let res = send(&ctx.app, start()).await;
-    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(send(&ctx.app, start()).await.status(), StatusCode::OK);
 }

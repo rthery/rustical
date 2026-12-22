@@ -12,8 +12,8 @@ pub use address_object::AddressObject;
 
 pub type Error = ParserError;
 
-/// Whether a rule repeats every second or minute: expanding one from an old start keeps a
-/// core busy for minutes.
+/// Whether a rule repeats more than once an hour on average over a day: expanding one from
+/// an old start keeps a core busy for minutes.
 #[must_use]
 pub fn repeats_too_often(ics: &str) -> bool {
     let unfolded = ics
@@ -21,10 +21,27 @@ pub fn repeats_too_often(ics: &str) -> bool {
         .replace("\n ", "")
         .replace("\n\t", "")
         .to_ascii_uppercase();
-    unfolded.lines().any(|l| {
-        (l.starts_with("RRULE") || l.starts_with("EXRULE"))
-            && (l.contains("SECONDLY") || l.contains("MINUTELY"))
-    })
+    unfolded
+        .lines()
+        .filter(|l| l.starts_with("RRULE") || l.starts_with("EXRULE"))
+        .any(|l| {
+            if l.contains("SECONDLY") || l.contains("MINUTELY") {
+                return true;
+            }
+            let values = |part: &str| {
+                l.split([';', ':'])
+                    .filter_map(|p| p.trim().strip_prefix(part))
+                    .map(|v| v.split(',').count())
+                    .max()
+                    .unwrap_or(1)
+            };
+            let hours = if l.contains("HOURLY") {
+                24
+            } else {
+                values("BYHOUR=")
+            };
+            hours * values("BYMINUTE=") * values("BYSECOND=") > 24
+        })
 }
 
 #[cfg(test)]
@@ -33,11 +50,17 @@ mod tests {
     fn rules_below_an_hour_are_found() {
         for rule in [
             "RRULE:FREQ=SECONDLY",
+            "RRULE:FREQ=DAILY;BYHOUR=1,2,3,4,5;BYMINUTE=0,10,20,30,40",
+            "RRULE:FREQ=HOURLY;BYMINUTE=0,30",
             "x\r\nrrule;X=1:INTERVAL=2;FREQ=MIN\r\n UTELY",
         ] {
             assert!(super::repeats_too_often(rule), "{rule}");
         }
-        for rule in ["RRULE:FREQ=HOURLY", "SUMMARY:RRULE SECONDLY"] {
+        for rule in [
+            "RRULE:FREQ=HOURLY",
+            "RRULE:FREQ=DAILY;BYHOUR=8,20;BYMINUTE=30",
+            "SUMMARY:RRULE SECONDLY",
+        ] {
             assert!(!super::repeats_too_often(rule), "{rule}");
         }
     }

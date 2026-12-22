@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::instrument;
 
-const MAX_FLOWS: usize = 200;
+const MAX_FLOWS: usize = 2000;
 const MAX_APP_NAME: usize = 100;
 
 pub async fn post_nextcloud_login(
@@ -40,9 +40,15 @@ pub async fn post_nextcloud_login(
         // We also enforce that condition here to prevent a memory leak where unpolled flows would
         // never be cleaned up
         flows.retain(|_, flow| Utc::now() - flow.created_at < Duration::minutes(10));
-        // Anyone can start one
+        // Anyone can start one: the oldest unanswered makes room.
         if flows.len() >= MAX_FLOWS {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            let oldest = flows
+                .iter()
+                .filter(|(_, f)| f.response.is_none())
+                .min_by_key(|(_, f)| f.created_at)
+                .map(|(id, _)| id.clone())
+                .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+            flows.remove(&oldest);
         }
         flows.insert(
             flow_id.clone(),

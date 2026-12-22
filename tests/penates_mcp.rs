@@ -1468,6 +1468,7 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
     let mut args = respond(&later, "declined");
     args["start"] = json!("2035-07-02T10:00:00Z");
     args["end"] = json!("2035-07-02T11:00:00Z");
+    let moved_args = args.clone();
     ok(a, "ann", "invitation_respond", args).await;
     let stored = ctx.stored("lunch-1").await;
     for part in [
@@ -1493,6 +1494,11 @@ async fn an_accepted_invitation_lands_in_the_calendar() {
     ctx.receive("bob@example.net", "CANCEL", &cancel);
     assert_eq!(list().await["cancelled"][0]["uid"], "lunch-1");
     ctx.stored("lunch-1").await;
+
+    let late = call(a, "ann", "invitation_respond", moved_args)
+        .await
+        .unwrap_err();
+    assert!(late.contains("cancelled"), "{late}");
 
     // Deleted, then invited again.
     ok(
@@ -1598,7 +1604,7 @@ async fn hostile_invitations_carry_nothing_into_the_answer() {
     let zone = "BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nSUMMARY:evil\r\nBEGIN:STANDARD\r\n\
                 TZNAME:evil\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\n\
                 END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID";
-    for tzid in ["Europe/Paris", "Bob's own"] {
+    for tzid in ["Europe/Paris", "Romance Standard Time", "Bob's own"] {
         let ics = LUNCH
             .replace("BEGIN:VEVENT\r\nUID", &zone.replace("Europe/Paris", tzid))
             .replace("lunch-1", tzid)
@@ -1614,7 +1620,12 @@ async fn hostile_invitations_carry_nothing_into_the_answer() {
     }
     let listed = ok(a, "ann", "invitations_list", json!({})).await;
     let open = listed["open"].as_array().unwrap();
-    assert!(!open.is_empty(), "{listed}");
+    // Never a time computed from the mail's own rules.
+    assert_eq!(
+        (open.len(), &listed["unreadable"]),
+        (2, &json!(1)),
+        "{listed}"
+    );
     for i in open {
         let mut args = respond(i["id"].as_str().unwrap(), "accepted");
         args["start"] = i["start"].clone();
@@ -1624,7 +1635,7 @@ async fn hostile_invitations_carry_nothing_into_the_answer() {
     for mail in ctx.sent() {
         let ics = mail["ics"].as_str().unwrap();
         assert!(
-            ics.contains("BEGIN:VTIMEZONE") && !ics.contains("evil"),
+            ics.contains("DTSTART;TZID=Europe/Paris:") && !ics.contains("evil"),
             "{ics}"
         );
     }
@@ -1697,7 +1708,7 @@ async fn an_invitation_does_not_replace_the_trash() {
     let ctx = setup().await;
     let cookie = ctx.ann().await;
     let a = &ctx.app;
-    put(a, &cookie, "dinner-1", DINNER).await;
+    put(a, &cookie, "phone-name", DINNER).await;
     let gone = json!({"calendar_id": "ann/home", "uid": "dinner-1"});
     ok(a, "ann", "event_delete", gone).await;
     let id = ctx.receive(

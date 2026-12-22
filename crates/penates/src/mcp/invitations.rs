@@ -24,6 +24,7 @@ pub(super) const MAX_RECIPIENTS: usize = 50;
 const DEFAULT_DAYS: i64 = 30;
 /// How far back an answered invitation may have been received.
 const MAX_DAYS: i64 = 180;
+/// Of a calendar from the mail.
 const MAX_LINES: usize = 5000;
 const MAX_EVENTS: usize = 50;
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
@@ -76,10 +77,11 @@ const SINGLE: [&str; 17] = [
     "TRANSP",
 ];
 /// What a time zone needs; the rest is free text.
-const ZONE: [&str; 8] = [
+const ZONE: [&str; 9] = [
     "BEGIN",
     "END",
     "TZID",
+    "X-LIC-LOCATION",
     "DTSTART",
     "TZOFFSETFROM",
     "TZOFFSETTO",
@@ -248,6 +250,15 @@ struct Parsed {
 impl Parsed {
     /// `None` for anything that is not one well-formed calendar of one event's VEVENTs.
     fn read(ics: &str) -> Option<Self> {
+        Self::read_within(ics, MAX_LINES, MAX_EVENTS)
+    }
+
+    /// The user's own event, which grows with every changed date.
+    fn read_own(ics: &str) -> Option<Self> {
+        Self::read_within(ics, MAX_LINES * 20, MAX_EVENTS * 40)
+    }
+
+    fn read_within(ics: &str, max_lines: usize, max_events: usize) -> Option<Self> {
         let bare_cr = ics.replace("\r\n", "\n").contains('\r');
         if bare_cr
             || ics
@@ -261,7 +272,7 @@ impl Parsed {
         let mut calendars = 0;
         for (count, l) in ContentLineParser::from_slice(ics.as_bytes()).enumerate() {
             let mut l = l.ok()?;
-            if count >= MAX_LINES {
+            if count >= max_lines {
                 return None;
             }
             l.name.make_ascii_uppercase();
@@ -310,7 +321,7 @@ impl Parsed {
             e.value("UID") == Some(&uid) && SINGLE.iter().all(|name| e.all(name).count() <= 1)
         });
         let done = calendars == 1 && open.is_empty();
-        (done && one_event && out.events.len() <= MAX_EVENTS).then_some(out)
+        (done && one_event && out.events.len() <= max_events).then_some(out)
     }
 
     /// The series' VEVENT, or the first when only occurrences are given.
@@ -339,6 +350,30 @@ impl Parsed {
 
     fn attends(&self, who: &str) -> bool {
         self.events.iter().any(|e| e.attendees().any(|a| a == who))
+    }
+
+    /// Renames every time zone to its IANA name, whose rules are then ours and not the
+    /// mail's: everyone sees the time the user approved. `None` for an unknown one.
+    fn use_known_zones(&mut self) -> Option<()> {
+        let zones = &self.zones;
+        let known = |name: &str| vtimezones_rs::VTIMEZONES.contains_key(name);
+        for l in self.events.iter_mut().flat_map(|e| &mut e.lines) {
+            let Some(tzid) = l.params.get_tzid().filter(|t| !known(t)) else {
+                continue;
+            };
+            let location = zones
+                .iter()
+                .find(|(id, _)| id == tzid)
+                .and_then(|(_, z)| z.iter().find(|l| l.name == "X-LIC-LOCATION"))
+                .map(|l| l.value.as_str())
+                .filter(|name| known(name));
+            let name = match location {
+                Some(name) => name,
+                None => caldata::types::get_proprietary_tzid(tzid)?.name(),
+            };
+            l.params.replace_param("TZID".into(), name.to_owned());
+        }
+        Some(())
     }
 
     /// The VTIMEZONE of every TZID in `events`, from this calendar or the IANA database.
@@ -534,7 +569,7 @@ struct Request {
 
 impl Request {
     fn read(received: &Received, me: &str) -> Option<Self> {
-        let calendar = Parsed::read(&received.ics)?;
+        let mut calendar = Parsed::read(&received.ics)?;
         if received.method != Method::Request || calendar.methods != ["REQUEST"] {
             return None;
         }
@@ -544,20 +579,10 @@ impl Request {
         if !calendar.attends(me) {
             return None;
         }
-        // No one meets every hour, and expanding such a rule is slow.
-        if calendar
-            .events
-            .iter()
-            .flat_map(|e| e.all("RRULE"))
-            .any(|l| {
-                let rule = l.value.to_ascii_uppercase();
-                ["SECONDLY", "MINUTELY", "HOURLY"]
-                    .iter()
-                    .any(|f| rule.contains(f))
-            })
-        {
+        if rustical_ical::repeats_too_often(&received.ics) {
             return None;
         }
+        calendar.use_known_zones()?;
         let events = calendar.events.iter().map(shared).collect();
         let object = import_event(&calendar.build(None, events)).ok()?;
         typed(&object)?;
@@ -807,7 +832,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 if !uids.contains(&uid) || out.events.contains_key(uid) {
                     continue;
                 }
-                let calendar = Parsed::read(object.get_ics())
+                let calendar = Parsed::read_own(object.get_ics())
                     .filter(|_| object.get_object_type() == CalendarObjectType::Event);
                 let uid = uid.to_owned();
                 let Some(calendar) = calendar else {
@@ -870,8 +895,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
         let (object, deleted) = self.event_or_deleted(&cal, uid).await?;
-        let calendar =
-            Parsed::read(object.get_ics()).ok_or_else(|| invalid("this event cannot be read"))?;
+        let calendar = Parsed::read_own(object.get_ics())
+            .ok_or_else(|| invalid("this event cannot be read"))?;
         let master = calendar.master().ok_or(ToolError::NotFound)?;
         let me = self.own_address(caller.user.id).await?;
         if calendar.organizer().as_ref() != Some(&me) {
@@ -1171,19 +1196,28 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     ) -> Result<(String, bool), ToolError> {
         let uid = request.calendar.uid();
         let own_id = penates_core::b64url(&penates_core::sha256(uid));
-        for id in [uid, own_id.as_str()] {
-            let found = self.cal.get_object(&cal.principal, &cal.id, id, true).await;
-            match found.map_err(store_err) {
-                Ok(object) if object.get_uid() == uid => {
-                    let copy = Parsed::read(object.get_ics()).and_then(|c| c.organizer());
-                    if copy.as_ref() != Some(&request.organizer) {
-                        return Err(invalid("the trash has something else with the same id"));
-                    }
-                    return Ok((id.to_owned(), true));
-                }
-                Ok(_) | Err(ToolError::NotFound) => {}
-                Err(e) => return Err(e),
+        let key = (cal.principal.clone(), cal.id.clone(), uid.to_owned());
+        let trashed: Option<(String, String)> = self
+            .penates
+            .db
+            .read(move |c| -> penates_core::Result<_> {
+                let mut found = c.prepare_cached(
+                    "SELECT id, ics FROM calendarobjects
+                     WHERE principal = ?1 AND cal_id = ?2 AND uid = ?3",
+                )?;
+                let mut rows = found.query(key)?;
+                Ok(match rows.next()? {
+                    Some(r) => Some((r.get(0)?, r.get(1)?)),
+                    None => None,
+                })
+            })
+            .await?;
+        if let Some((id, ics)) = trashed {
+            let copy = Parsed::read_own(&ics).and_then(|c| c.organizer());
+            if copy.as_ref() != Some(&request.organizer) {
+                return Err(invalid("the trash has something else with the same id"));
             }
+            return Ok((id, true));
         }
         Ok((own_id, false))
     }
@@ -1253,6 +1287,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 "this invitation is outdated: answer the later one of invitations_list",
             ));
         }
+        if cancelled(&received, &request) {
+            return Err(invalid("the organizer cancelled this event"));
+        }
         let stored = self.replaced(&p, &request).await?;
         let cal = stored.as_ref().map_or(&cal, |s| &s.cal);
         if stored.is_none() {
@@ -1315,6 +1352,22 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         }
         Ok(ToolOutput::json(out))
     }
+}
+
+/// Whether the sender of `request` cancelled it since.
+fn cancelled(received: &[Received], request: &Request) -> bool {
+    received
+        .iter()
+        .filter(|r| {
+            r.method == Method::Cancel && plain_address(&r.from).as_ref() == Some(&request.sender)
+        })
+        .filter_map(|r| Parsed::read(&r.ics))
+        .any(|c| {
+            c.uid() == request.calendar.uid()
+                && c.organizer().as_ref() == Some(&request.organizer)
+                && c.master()
+                    .is_some_and(|e| !e.is_occurrence() && e.sequence() >= request.sequence)
+        })
 }
 
 /// A cancellation of an event the user has, `None` when it changes nothing.
@@ -1422,6 +1475,10 @@ fn with_answers(ics: &str, calendar: &Parsed) -> Option<Vec<ContentLine>> {
 /// added to their copy (alarms, private fields, changed dates of an unchanged series).
 fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer) -> String {
     let copies: &[Event] = stored.map_or(&[], |s| &s.calendar.events);
+    // An update from the organizer does not end the calendar service's.
+    let sender = stored
+        .and_then(|s| s.calendar.master()?.value(SENDER))
+        .unwrap_or(&request.sender);
     let mut events: Vec<Vec<ContentLine>> = Vec::with_capacity(request.calendar.events.len());
     for e in &request.calendar.events {
         let mut lines = shared(e);
@@ -1435,7 +1492,7 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
         if answer == Answer::Declined {
             lines.push(line("TRANSP", "TRANSPARENT".into()));
         }
-        lines.push(line(SENDER, request.sender.clone()));
+        lines.push(line(SENDER, sender.to_owned()));
         if let Some(copy) = copies
             .iter()
             .find(|c| c.value("RECURRENCE-ID") == e.value("RECURRENCE-ID"))
