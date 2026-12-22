@@ -796,6 +796,33 @@ async fn bad_import_files_answer_400() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn anyone_can_read_the_app_manifest_and_a_signed_in_page_links_it() {
+    let ctx = setup().await;
+    let res = send(&ctx.app, get("/manifest.webmanifest", None)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let manifest = body_text(res).await;
+    assert!(manifest.contains(r#""name":"Diarium""#), "{manifest}");
+    let icon = manifest.split("\"src\":\"").nth(1).unwrap();
+    let icon = icon.split('"').next().unwrap();
+    assert_eq!(
+        send(&ctx.app, get(icon, None)).await.status(),
+        StatusCode::OK
+    );
+
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    let page = send(
+        &ctx.app,
+        get("/frontend/user/romain/calendar", Some(&cookie)),
+    )
+    .await;
+    let page = body_text(page).await;
+    assert!(page.contains(r#"rel="manifest""#) && page.contains("install-offer"));
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pages_cannot_be_framed_and_flows_are_bounded() {
     let ctx = setup().await;
     let start = || {

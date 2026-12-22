@@ -46,9 +46,9 @@ static ICONS: Asset = Asset::new(
 );
 static EXTRA: [&Asset; 3] = [&STYLESHEET, &SCRIPT, &ICONS];
 
-/// `/_p/{file}`: the shared Penates assets and Diarium's own.
+/// The web app manifest and `/_p/{file}`: the shared Penates assets and Diarium's own.
 pub fn assets_router() -> Router {
-    penates_ui::assets::router_with(&EXTRA)
+    penates_ui::apps::DIARIUM.router(&EXTRA)
 }
 
 /// Upload limit of the server, checked by the import dialogs before sending.
@@ -155,6 +155,7 @@ impl Shell {
         let launcher = Service::list(self.services.iter().map(ServiceLink::parts));
         let mut page = Page::new(self.prefs, title, service);
         page.launcher = &launcher;
+        page.app = Some(penates_ui::apps::DIARIUM.links());
         let groups = user.memberships_without_self().join(", ");
         let detail = if groups.is_empty() {
             user.id.clone()
