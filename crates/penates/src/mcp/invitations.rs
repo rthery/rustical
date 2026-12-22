@@ -40,6 +40,11 @@ const SENDER: &str = "X-PENATES-SENDER";
 pub(super) const INVITED: &str = "X-PENATES-INVITED";
 /// On it, once a removed guest was sent a cancellation: its SEQUENCE.
 pub(super) const UNINVITED: &str = "X-PENATES-CANCELLED";
+/// On it, once that guest was invited again.
+pub(super) const BACK: &str = "X-PENATES-BACK";
+/// On it: the lowest SEQUENCE to mail that address, past a cancellation it got. The event's
+/// own stays, so that the other guests' answers still count.
+const FLOOR: &str = "X-PENATES-AFTER";
 
 /// What an event says to other people. Alarms, notes and vendor fields stay home, and
 /// those of a received event are not stored.
@@ -301,22 +306,47 @@ impl Event {
             .all(needs_action)
     }
 
-    fn invited(&self, who: &str) -> bool {
+    fn mark(&self, who: &str) -> Option<&ContentLine> {
         self.all(INVITED)
-            .any(|l| address(l).as_deref() == Some(who))
+            .find(|l| address(l).as_deref() == Some(who))
     }
 
-    /// Notes that an invitation goes to `who`, who may have been sent a cancellation.
-    fn invite(&mut self, who: &str) {
-        let mark = self
+    fn invited(&self, who: &str) -> bool {
+        self.mark(who).is_some()
+    }
+
+    /// The lowest SEQUENCE that calendars holding a cancellation of one of `who` take.
+    fn floor(&self, who: &[String]) -> u32 {
+        let number = |l: &ContentLine, name| l.params.get_param(name)?.parse::<u32>().ok();
+        who.iter()
+            .filter_map(|w| self.mark(w))
+            .flat_map(|l| {
+                [
+                    number(l, FLOOR),
+                    number(l, UNINVITED).map(|n| n.saturating_add(1)),
+                ]
+            })
+            .flatten()
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Notes that an invitation with SEQUENCE `floor` or more goes to `who`.
+    fn invite(&mut self, who: &str, floor: u32) {
+        let found = self
             .lines
-            .iter_mut()
-            .find(|l| l.name == INVITED && address(l).as_deref() == Some(who));
-        match mark {
-            Some(l) => {
-                l.params.remove(UNINVITED);
-            }
-            None => self.lines.push(line(INVITED, format!("mailto:{who}"))),
+            .iter()
+            .position(|l| l.name == INVITED && address(l).as_deref() == Some(who));
+        let at = found.unwrap_or_else(|| {
+            self.lines.push(line(INVITED, format!("mailto:{who}")));
+            self.lines.len() - 1
+        });
+        let params = &mut self.lines[at].params;
+        if params.get_param(UNINVITED).is_some() {
+            params.replace_param(BACK.into(), "TRUE".into());
+        }
+        if floor > 0 {
+            params.replace_param(FLOOR.into(), floor.to_string());
         }
     }
 
@@ -839,6 +869,16 @@ enum Applied {
 /// Sets the PARTSTAT of the attendee answering in `reply`, on the user's own event.
 fn apply_reply(stored: &mut Parsed, reply: &Event, who: &str, me: &str) -> Applied {
     let occurrence = reply.value("RECURRENCE-ID");
+    // What a guest said before their cancellation is void, also once they are back.
+    let void = stored.master().and_then(|m| m.mark(who)).is_some_and(|l| {
+        l.params.get_param(UNINVITED).is_some_and(|told| {
+            l.params.get_param(BACK).is_none()
+                || told.parse().is_ok_and(|told: u32| reply.sequence() <= told)
+        })
+    });
+    if void {
+        return Applied::Unknown;
+    }
     let Some(event) = stored
         .events
         .iter_mut()
@@ -1184,14 +1224,15 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let now = stamp();
         let index = calendar.master_index();
         if removed {
-            let ics = removal(&calendar, index, &recipients, cancelled, &now);
+            let (ics, mailed) = removal(&calendar, index, &recipients, cancelled, &now);
             let sent = self
                 .mail(caller.user.id, Method::Cancel, &ics, &recipients)
                 .await?;
-            let sequence = calendar.events[index].sequence().to_string();
             for l in &mut calendar.events[index].lines {
                 if l.name == INVITED && address(l).is_some_and(|a| recipients.contains(&a)) {
-                    l.params.replace_param(UNINVITED.into(), sequence.clone());
+                    l.params.replace_param(UNINVITED.into(), mailed.to_string());
+                    l.params.remove(BACK);
+                    l.params.remove(FLOOR);
                 }
             }
             self.keep_sent(
@@ -1205,28 +1246,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .await;
             return Ok(sent_output(sent, &recipients));
         }
+        let floor = calendar.events[index].floor(&recipients);
         match kind {
             Kind::Invitation => {
-                // Calendars drop an invitation that is not past the cancellation they got.
-                let told = calendar.events[index]
-                    .all(INVITED)
-                    .filter(|l| address(l).is_some_and(|a| recipients.contains(&a)))
-                    .filter_map(|l| l.params.get_param(UNINVITED)?.parse::<u32>().ok())
-                    .max();
-                for e in &mut calendar.events {
-                    if let Some(told) = told.filter(|told| *told >= e.sequence()) {
-                        let next = told.saturating_add(1);
-                        set(&mut e.lines, "SEQUENCE", next.to_string());
-                    }
-                    e.ask_again();
-                }
+                calendar.events.iter_mut().for_each(Event::ask_again);
                 for r in &recipients {
-                    calendar.events[index].invite(r);
+                    calendar.events[index].invite(r, floor);
                 }
             }
             Kind::Cancellation => {
                 for e in &mut calendar.events {
-                    let next = e.sequence().saturating_add(1);
+                    let next = e.sequence().saturating_add(1).max(floor);
                     set(&mut e.lines, "SEQUENCE", next.to_string());
                 }
             }
@@ -1237,6 +1267,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .map(|e| {
                 let mut lines = shared(e);
                 set(&mut lines, "DTSTAMP", now.clone());
+                if floor > e.sequence() {
+                    set(&mut lines, "SEQUENCE", floor.to_string());
+                }
                 if kind == Kind::Cancellation {
                     set(&mut lines, "STATUS", "CANCELLED".into());
                 }
@@ -1870,7 +1903,7 @@ fn removal(
     recipients: &[String],
     cancelled: bool,
     now: &str,
-) -> String {
+) -> (String, u32) {
     let event = &calendar.events[index];
     let mut lines = shared(event);
     lines.retain(|l| {
@@ -1886,11 +1919,12 @@ fn removal(
     );
     set(&mut lines, "DTSTAMP", now.to_owned());
     set(&mut lines, "STATUS", "CANCELLED".into());
-    if cancelled {
-        let next = event.sequence().saturating_add(1);
-        set(&mut lines, "SEQUENCE", next.to_string());
-    }
-    calendar.build(Some(Method::Cancel), vec![lines])
+    let mailed = event
+        .sequence()
+        .saturating_add(u32::from(cancelled))
+        .max(event.floor(recipients));
+    set(&mut lines, "SEQUENCE", mailed.to_string());
+    (calendar.build(Some(Method::Cancel), vec![lines]), mailed)
 }
 
 /// `lines` with the SEQUENCE and the mailed addresses of each event of `calendar`, which

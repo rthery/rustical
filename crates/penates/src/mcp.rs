@@ -1030,7 +1030,10 @@ fn event_detail(cal: &Calendar, ev: &IcalEvent, overrides: usize) -> Value {
     let mailed = ev.get_named_content_line(invitations::INVITED);
     let uninvited: Vec<&str> = mailed
         .iter()
-        .filter(|l| l.params.get_param(invitations::UNINVITED).is_none())
+        .filter(|l| {
+            l.params.get_param(invitations::UNINVITED).is_none()
+                || l.params.get_param(invitations::BACK).is_some()
+        })
         .filter_map(|l| l.value.strip_prefix("mailto:"))
         .filter(|a| {
             !ev.get_named_content_line("ATTENDEE").iter().any(|g| {

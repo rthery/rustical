@@ -2350,3 +2350,81 @@ async fn an_answer_to_an_invitation_from_a_group_calendar_is_recorded() {
     .await;
     assert_eq!(got["attendees"][0]["status"], "ACCEPTED", "{got}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inviting_a_removed_guest_again_leaves_the_others_answers_and_voids_theirs() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let both = json!(["bob@example.net", "cyd@example.net"]);
+    let made = ok(
+        a,
+        "ann",
+        "event_create",
+        json!({"calendar_id": "ann/home", "title": "Party", "start": "2035-06-12T20:00:00+02:00",
+               "end": "2035-06-12T22:00:00+02:00", "attendees": both}),
+    )
+    .await;
+    let uid = made["uid"].as_str().unwrap().to_owned();
+    let guests = |to: &Value| {
+        ok(
+            a,
+            "ann",
+            "event_update",
+            json!({"calendar_id": "ann/home", "uid": uid, "current_title": "Party", "attendees": to}),
+        )
+    };
+    let send = |kind: &str, to: &Value| {
+        ok(
+            a,
+            "ann",
+            "invitation_send",
+            json!({"calendar_id": "ann/home", "uid": uid, "kind": kind, "title": "Party",
+                   "start": "2035-06-12T20:00:00+02:00", "end": "2035-06-12T22:00:00+02:00",
+                   "recipients": to}),
+        )
+    };
+    let list = || ok(a, "ann", "invitations_list", json!({}));
+    let reply = |who: &str, sequence: u32, stamp: &str| {
+        let ics = answer("ACCEPTED", sequence, stamp)
+            .replace("dinner-1", &uid)
+            .replace("bob@example.net", who);
+        ctx.receive(who, "REPLY", &ics);
+    };
+    let bob = json!(["bob@example.net"]);
+    send("invitation", &both).await;
+    reply("bob@example.net", 0, "20260102T080000Z");
+    guests(&json!(["cyd@example.net"])).await;
+    send("cancellation", &bob).await;
+    guests(&both).await;
+    assert_eq!(list().await["answers"], json!([]));
+    send("invitation", &bob).await;
+    assert_eq!(list().await["answers"], json!([]));
+    let mail = ctx.sent().pop().unwrap();
+    assert!(
+        mail["ics"].as_str().unwrap().contains("SEQUENCE:1"),
+        "{mail}"
+    );
+
+    // Cyd answers the mail she already had.
+    reply("cyd@example.net", 0, "20260103T080000Z");
+    let answers = list().await["answers"].clone();
+    assert_eq!(answers.as_array().unwrap().len(), 1, "{answers}");
+    assert_eq!(answers[0]["applied"], true, "{answers}");
+    reply("bob@example.net", 1, "20260104T080000Z");
+    assert!(list().await["answers"].to_string().contains("bob@"));
+
+    // Removed again from a cancelled event: the mark keeps the sequence mailed.
+    guests(&json!(["cyd@example.net"])).await;
+    let (object, ics) = ctx.find(&uid).await.unwrap();
+    let cancelled = ics.replace("END:VEVENT", "STATUS:CANCELLED\r\nEND:VEVENT");
+    put(a, &cookie, &object, &cancelled).await;
+    send("cancellation", &bob).await;
+    let mail = ctx.sent().pop().unwrap();
+    assert!(
+        mail["ics"].as_str().unwrap().contains("SEQUENCE:1"),
+        "{mail}"
+    );
+    let stored = ctx.stored(&uid).await.replace("\r\n ", "");
+    assert!(stored.contains("X-PENATES-CANCELLED=1"), "{stored}");
+}
