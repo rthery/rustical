@@ -213,6 +213,7 @@ pub async fn cmd_serve(
     }
 
     let bind_config = config.http.bind_config()?;
+    let penates_mode = penates.is_some();
     let serve_task = match bind_config {
         HttpBindConfig::Tcp(address) => {
             let listener = provided_listeners
@@ -224,13 +225,21 @@ pub async fn cmd_serve(
                 if let Some(start_notifier) = start_notifier {
                     start_notifier.notify_waiters();
                 }
-                let app = ServiceExt::<Request>::into_make_service_with_connect_info::<
-                    std::net::SocketAddr,
-                >(app);
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown_signal())
-                    .await
-                    .unwrap();
+                if penates_mode {
+                    // Core's connection caps and header timeout.
+                    let app = axum::Router::new().fallback_service(app);
+                    penates_core::http::serve(listener, app, shutdown_signal())
+                        .await
+                        .unwrap();
+                } else {
+                    let app = ServiceExt::<Request>::into_make_service_with_connect_info::<
+                        std::net::SocketAddr,
+                    >(app);
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(shutdown_signal())
+                        .await
+                        .unwrap();
+                }
             })
         }
 

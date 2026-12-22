@@ -27,7 +27,8 @@ use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
 use penates_core::http::{
-    HttpConfig, client_ip, csp_with_form_targets, harden_with, normalize_origin, same_origin,
+    ClientIp, HttpConfig, client_ip, csp_with_form_targets, harden_with, is_page_load,
+    normalize_origin, same_origin,
 };
 use penates_core::mcp::McpServer;
 use penates_core::tokens::Limiter;
@@ -437,6 +438,21 @@ async fn authenticate<AP: AuthenticationProvider>(
         Err(e) => return internal(e),
     };
     let signed_in = principal.is_some();
+    // Sign in again while a page loads, not in the middle of using it.
+    if signed_in && browser && req.method() == Method::GET && is_page_load(req.headers()) {
+        match p.sessions.renewal_due(req.headers()).await {
+            Ok(false) => {}
+            Ok(true) => {
+                let ip = ClientIp(request_ip(&req, gate.trusted_proxy));
+                let next = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+                return p
+                    .sessions
+                    .start_sign_in(req.headers(), Some(ip), next)
+                    .unwrap_or_else(internal);
+            }
+            Err(e) => return internal(e),
+        }
+    }
     let session = if signed_in {
         p.sessions.session_hash(req.headers())
     } else {

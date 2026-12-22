@@ -10,11 +10,14 @@ use penates_core::auth::{
     read_message, socket_path, write_message,
 };
 use rustical::app::make_app;
-use rustical::config::{DataStoreConfig, NextcloudLoginConfig, SqliteDataStoreConfig};
-use rustical::get_data_stores;
+use rustical::config::{
+    Config, DataStoreConfig, DavPushConfig, HttpConfig, MaintenanceConfig, NextcloudLoginConfig,
+    SqliteDataStoreConfig, TracingConfig,
+};
+use rustical::{Args, Command, cmd_serve, get_data_stores};
 use rustical_caldav::CalDavConfig;
 use rustical_frontend::FrontendConfig;
-use rustical_penates::Penates;
+use rustical_penates::{Penates, StorageConfig};
 use rustical_store::Secret;
 use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
 use tower::ServiceExt;
@@ -863,4 +866,121 @@ async fn deeply_nested_input_is_refused() {
     }
     atrium.abort();
     ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_load_renews_a_session_near_its_end() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in(&ctx.app).await;
+    let page = |dest: &str| {
+        let mut req = get("/frontend/user/romain", Some(&cookie));
+        req.headers_mut()
+            .insert("sec-fetch-dest", dest.parse().unwrap());
+        req
+    };
+    assert_eq!(
+        send(&ctx.app, page("document")).await.status(),
+        StatusCode::OK
+    );
+
+    // Close to the 90 days, past which use no longer extends a session.
+    ctx.db()
+        .write(|c| -> penates_core::Result<usize> {
+            Ok(c.execute(
+                "UPDATE session SET created_at = unixepoch() - 90 * 86400 + 3600,
+                     expires_at = unixepoch() + 3600",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    // A script's request goes on with the session, a page load signs in again.
+    assert_eq!(send(&ctx.app, page("empty")).await.status(), StatusCode::OK);
+    let res = send(&ctx.app, page("document")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(location(&res).starts_with("https://atrium.example/authorize?"));
+    atrium.abort();
+    ctx.push.abort();
+}
+
+/// Core's serve takes a limited number of connections: the next one waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn penates_mode_serves_with_core_connection_limits() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = Config {
+        data_store: DataStoreConfig::Sqlite(SqliteDataStoreConfig {
+            db_url: dir.path().join("rustical.sqlite3").display().to_string(),
+            run_repairs: true,
+            skip_broken: false,
+        }),
+        http: HttpConfig {
+            bind: Some(format!("127.0.0.1:{port}")),
+            public_origin: Some(ORIGIN.into()),
+            ..HttpConfig::default()
+        },
+        frontend: FrontendConfig::default(),
+        oidc: None,
+        tracing: TracingConfig::default(),
+        dav_push: DavPushConfig::default(),
+        nextcloud_login: NextcloudLoginConfig::default(),
+        caldav: CalDavConfig::default(),
+        maintenance: MaintenanceConfig::default(),
+        atrium: Some(AtriumConfig {
+            url: "https://atrium.example".into(),
+            client_id: "diarium".into(),
+            redirect_uri: "https://diarium.example/auth/callback".into(),
+            app_redirect_uri: None,
+            socket_dir: dir.path().to_path_buf(),
+            uid: penates_core::effective_uid(),
+        }),
+        storage: Some(StorageConfig {
+            hot: dir.path().to_path_buf(),
+        }),
+        nuntium: None,
+    };
+    let args = Args {
+        config_file: String::new(),
+        no_migrations: false,
+        command: Command::Serve,
+    };
+    let server = tokio::spawn(cmd_serve(args, config, None, false));
+
+    let connect = || TcpStream::connect(("127.0.0.1", port));
+    let mut first = None;
+    for _ in 0..100 {
+        first = connect().await.ok();
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut idle = vec![first.unwrap()];
+    while idle.len() < penates_core::conn::Limits::default().connections {
+        idle.push(connect().await.unwrap());
+    }
+    let mut extra = connect().await.unwrap();
+    extra
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = [0; 12];
+    let waiting = tokio::time::timeout(Duration::from_secs(1), extra.read_exact(&mut answer));
+    assert!(waiting.await.is_err(), "answered over the limit");
+    drop(idle);
+    tokio::time::timeout(Duration::from_secs(10), extra.read_exact(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 "));
+    server.abort();
 }
