@@ -307,7 +307,32 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                 }),
                 "Update contact {current_name}",
             ) => contact_update,
-        );
+        )
+            .french(
+                "event_create",
+                "Créer un événement",
+                "Créer l'événement « {title} » le {start}",
+            )
+            .french(
+                "event_update",
+                "Modifier un événement",
+                "Modifier l'événement « {current_title} » dans {calendar_id} (dates modifiées : {edited_occurrences})",
+            )
+            .french(
+                "event_delete",
+                "Supprimer un événement",
+                "Supprimer l'événement « {current_title} » de {calendar_id} (dates modifiées : {edited_occurrences})",
+            )
+            .french(
+                "contact_create",
+                "Créer un contact",
+                "Créer le contact « {name} »",
+            )
+            .french(
+                "contact_update",
+                "Modifier un contact",
+                "Modifier le contact « {current_name} »",
+            );
         if self.nuntium_uid.is_none() {
             return Ok(server);
         }
@@ -375,7 +400,17 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                 }),
                 "Answer {answer} to {organizer} for {title}, {start} to {end} ({edited_occurrences} changed dates), mailed by {sent_by}",
             ) => invitation_respond,
-        ))
+        )
+            .french(
+                "invitation_send",
+                "Envoyer une invitation",
+                "Envoyer par mail ({kind}) « {title} », de {start} à {end} (dates modifiées : {edited_occurrences}), à {recipients}",
+            )
+            .french(
+                "invitation_respond",
+                "Répondre à une invitation",
+                "Répondre {answer} à {organizer} pour « {title} », de {start} à {end} (dates modifiées : {edited_occurrences}), envoyée par {sent_by}",
+            ))
     }
 }
 

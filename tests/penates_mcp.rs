@@ -346,6 +346,16 @@ async fn create(
         .to_owned()
 }
 
+fn placeholders(text: &str) -> Vec<&str> {
+    let mut names: Vec<_> = text
+        .split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tools_list_marks_reads_and_confirms_writes() {
     let ctx = setup().await;
@@ -400,7 +410,15 @@ async fn tools_list_marks_reads_and_confirms_writes() {
         } else {
             assert!(writes.contains(&name), "{name}");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(false), "{name}");
-            assert!(tool["_meta"]["penates/confirm"].is_string(), "{name}");
+            let confirm = tool["_meta"]["penates/confirm"].as_str().unwrap();
+            let french = &tool["_meta"]["penates/fr"];
+            let title = french["title"].as_str().expect(name);
+            let french = french["confirm"].as_str().expect(name);
+            assert!(title.chars().count() <= 80, "{name}");
+            assert!(french.chars().count() <= 200, "{name}");
+            assert!(!title.contains(char::is_control), "{name}");
+            assert!(!french.contains(char::is_control), "{name}");
+            assert_eq!(placeholders(french), placeholders(confirm), "{name}");
             let open_world = name.starts_with("invitation_");
             assert_eq!(
                 tool["annotations"]["openWorldHint"],
