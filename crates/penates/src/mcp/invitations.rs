@@ -375,10 +375,12 @@ impl Parsed {
 
     /// The series' VEVENT, or the first when only occurrences are given.
     fn master(&self) -> Option<&Event> {
-        self.events
-            .iter()
-            .find(|e| !e.is_occurrence())
-            .or_else(|| self.events.first())
+        self.series().or_else(|| self.events.first())
+    }
+
+    /// The series' VEVENT, or the only one of a single event.
+    fn series(&self) -> Option<&Event> {
+        self.events.iter().find(|e| !e.is_occurrence())
     }
 
     fn uid(&self) -> &str {
@@ -706,7 +708,7 @@ impl Stored {
 
     /// Whether the user has a later version of what `request` is about.
     fn is_past(&self, request: &Request) -> bool {
-        let series = self.calendar.master();
+        let series = self.calendar.series();
         if request.occurrences_only() {
             return request.calendar.events.iter().any(|e| {
                 let copy = self.copy_of(e).or(series);
@@ -725,7 +727,7 @@ impl Stored {
             });
         }
         self.calendar
-            .master()
+            .series()
             .is_some_and(|e| e.version() >= request.version() && !e.open_for(me))
     }
 
@@ -1179,12 +1181,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
 
     /// Writes the attendees' new answers into the stored event, every other line kept.
     async fn save_answers(&self, event: &Stored) -> Result<(), ToolError> {
-        let object = self
-            .cal
-            .get_object(&event.cal.principal, &event.cal.id, &event.object_id, false)
-            .await
-            .map_err(store_err)?;
-        let Some(lines) = with_answers(object.get_ics(), &event.calendar) else {
+        let Some(lines) = with_answers(&event.ics, &event.calendar) else {
             return Ok(());
         };
         let updated = import_event(&generate(&lines))?;
@@ -1194,7 +1191,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 &event.cal.id,
                 &event.object_id,
                 updated,
-                object.get_ics(),
+                &event.ics,
                 false,
             )
             .await
@@ -1613,8 +1610,8 @@ fn open_entry(
     ))
 }
 
-/// The lines of `ics` with the attendees' answers of `calendar`, `None` when they changed
-/// from another device meanwhile: the next listing applies them.
+/// The lines of `ics` with the attendees' answers of `calendar`, `None` when they are not
+/// the same attendees.
 fn with_answers(ics: &str, calendar: &Parsed) -> Option<Vec<ContentLine>> {
     let mut new = calendar
         .events
@@ -1687,6 +1684,8 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
         if let Some(copy) = copies
             .iter()
             .find(|c| c.value("RECURRENCE-ID") == e.value("RECURRENCE-ID"))
+            // A date that changes for the first time keeps what the user added to the series.
+            .or_else(|| stored?.calendar.series())
         {
             lines.extend(
                 copy.lines
@@ -1714,8 +1713,8 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
             }
         }
     } else if let Some(s) = stored
-        && same_series(&s.calendar, "DTSTART")
-        && same_series(&s.calendar, "RRULE")
+        && (s.calendar.series().is_none()
+            || (same_series(&s.calendar, "DTSTART") && same_series(&s.calendar, "RRULE")))
     {
         for copy in copies.iter().filter(|c| c.is_occurrence()) {
             let id = copy.value("RECURRENCE-ID");

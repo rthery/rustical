@@ -1918,6 +1918,8 @@ async fn one_date_of_a_series_can_be_answered() {
         assert!(stored.contains(part), "{part} missing in {stored}");
     }
     assert_eq!(stored.matches("BEGIN:VEVENT").count(), 2, "{stored}");
+    let private = stored.matches("X-PRIVATE:mine").count();
+    assert_eq!(private, 2, "on the changed date too: {stored}");
     let listed = ok(a, "ann", "invitations_list", json!({})).await;
     assert_eq!(listed["open"].as_array().unwrap().len(), 1, "{listed}");
 
@@ -1975,4 +1977,34 @@ async fn a_write_over_a_changed_event_is_refused() {
     let now = read().await.unwrap().get_ics().to_owned();
     assert!(changed(over(now.clone(), true).await));
     assert!(over(now, false).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_date_answered_first_does_not_hide_its_series() {
+    let ctx = setup().await;
+    ctx.ann().await;
+    let a = &ctx.app;
+    let series = LUNCH.replace("SEQUENCE:0", "SEQUENCE:0\r\nRRULE:FREQ=WEEKLY;COUNT=5");
+    let whole = ctx.receive("bob@example.net", "REQUEST", &series);
+    let one = LUNCH
+        .replace("20350701T100000Z", "20350708T140000Z")
+        .replace("20350701T110000Z", "20350708T143000Z")
+        .replace("SEQUENCE:0", "SEQUENCE:1\r\nRECURRENCE-ID:20350708T100000Z")
+        .replace("20260101T080000Z", "20260105T080000Z");
+    let date = ctx.receive("bob@example.net", "REQUEST", &one);
+    let mut args = respond(&date, "accepted");
+    args["start"] = json!("2035-07-08T14:00:00Z");
+    args["end"] = json!("2035-07-08T14:30:00Z");
+    args["edited_occurrences"] = json!(1);
+    ok(a, "ann", "invitation_respond", args).await;
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["open"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["open"][0]["only_dates"], json!([]));
+
+    let mut args = respond(&whole, "accepted");
+    args["repeats"] = json!(true);
+    ok(a, "ann", "invitation_respond", args).await;
+    let stored = ctx.stored("lunch-1").await;
+    assert!(stored.contains("RRULE:FREQ=WEEKLY;COUNT=5"), "{stored}");
+    assert!(stored.contains("DTSTART:20350708T140000Z"), "{stored}");
 }
