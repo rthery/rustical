@@ -132,6 +132,18 @@ struct Received {
     from_verified: bool,
 }
 
+/// Nuntium's `list_itip` with `complete`.
+#[derive(Debug, Deserialize)]
+struct Inbox {
+    invitations: Vec<Received>,
+    /// False when a mail was left out: too large, out of time or budget, or a full list.
+    complete: bool,
+}
+
+/// Said to the model when [`Inbox::complete`] is false.
+const INCOMPLETE: &str = "Not every mail could be read, so invitations, answers or cancellations \
+                          may be missing. Tell the user to check their mail for them.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -935,12 +947,16 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         }
     }
 
-    async fn received(&self, user: i64, days: i64) -> Result<Vec<Received>, ToolError> {
+    async fn received(&self, user: i64, days: i64) -> Result<Inbox, ToolError> {
         let since = (Utc::now() - TimeDelta::days(days))
             .format("%Y-%m-%d")
             .to_string();
-        self.ask(user, "list_itip", &json!({ "since": since }))
-            .await
+        self.ask(
+            user,
+            "list_itip",
+            &json!({ "since": since, "complete": true }),
+        )
+        .await
     }
 
     /// The user's own events with one of `uids`, writable calendars only.
@@ -1292,7 +1308,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         };
         let p = self.principal(caller).await?;
         let me = self.own_address(caller.user.id).await?;
-        let received = self.received(caller.user.id, days).await?;
+        let Inbox {
+            invitations: received,
+            complete,
+        } = self.received(caller.user.id, days).await?;
         let calendars: Vec<Option<Parsed>> =
             received.iter().map(|r| Parsed::read(&r.ics)).collect();
         let uids: Vec<&str> = calendars.iter().flatten().map(Parsed::uid).collect();
@@ -1354,12 +1373,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .collect();
         listed.sort_by_key(|(start, _)| *start);
         let open: Vec<Value> = listed.into_iter().map(|(_, v)| v).collect();
-        Ok(ToolOutput::json(json!({
+        let mut out = json!({
             "open": open,
             "answers": answers,
             "cancelled": cancelled,
             "unreadable": unreadable,
-        })))
+            "complete": complete,
+        });
+        if !complete {
+            out["note"] = INCOMPLETE.into();
+        }
+        Ok(ToolOutput::json(out))
     }
 
     /// The user's copy of an invitation, refused when the mail may not change it.
@@ -1467,11 +1491,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         }
         let user = caller.user.id;
         let me = self.own_address(user).await?;
-        let received = self.received(user, MAX_DAYS).await?;
-        let mail = received
-            .iter()
-            .find(|r| r.id == id)
-            .ok_or(ToolError::NotFound)?;
+        let Inbox {
+            invitations: received,
+            complete,
+        } = self.received(user, MAX_DAYS).await?;
+        let mail = received.iter().find(|r| r.id == id).ok_or_else(|| {
+            if complete {
+                ToolError::NotFound
+            } else {
+                invalid("this invitation was not read, because not every mail could be: tell the user to answer it from their mail")
+            }
+        })?;
         let request = Request::read(mail, &me)
             .ok_or_else(|| invalid("this is not an invitation to the user"))?;
         let uid = request.calendar.uid();

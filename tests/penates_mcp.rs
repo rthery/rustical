@@ -96,6 +96,8 @@ struct Mail {
     sent: Vec<Value>,
     inbox: Vec<Value>,
     refusal: Option<&'static str>,
+    /// Nuntium left some mail out.
+    incomplete: bool,
 }
 
 /// Nuntium's socket: every user's mailbox is `<name>@example.org`.
@@ -112,7 +114,10 @@ fn fake_nuntium(dir: &Path, mail: Arc<Mutex<Mail>>) -> tokio::task::JoinHandle<(
                         Reply::Ok(json!("Ann@example.org"))
                     }
                     "itip_address" => Reply::Ok(json!("bob@example.org")),
-                    "list_itip" => Reply::Ok(json!(mail.inbox)),
+                    "list_itip" if request["args"]["complete"] == true => Reply::Ok(json!({
+                        "invitations": mail.inbox,
+                        "complete": !mail.incomplete,
+                    })),
                     "send_itip" => {
                         if let Some(refusal) = mail.refusal {
                             Reply::Error(refusal.into())
@@ -2183,4 +2188,20 @@ async fn a_date_answered_first_does_not_hide_its_series() {
     let stored = ctx.stored("lunch-1").await;
     assert!(stored.contains("RRULE:FREQ=WEEKLY;COUNT=5"), "{stored}");
     assert!(stored.contains("DTSTART:20350708T140000Z"), "{stored}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_missing_some_mail_says_so() {
+    let ctx = setup().await;
+    let list = || ok(&ctx.app, "ann", "invitations_list", json!({}));
+    let whole = list().await;
+    assert_eq!(whole["complete"], true);
+    assert_eq!(whole.get("note"), None);
+    ctx.mail.lock().unwrap().incomplete = true;
+    let partial = list().await;
+    assert_eq!(partial["complete"], false);
+    assert!(
+        partial["note"].as_str().unwrap().contains("may be missing"),
+        "{partial}"
+    );
 }
