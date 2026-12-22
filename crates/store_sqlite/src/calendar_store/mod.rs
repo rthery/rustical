@@ -1061,6 +1061,65 @@ impl CalendarWriteStore for SqliteCalendarStore {
         Ok(())
     }
 
+    #[instrument(skip(object, old))]
+    async fn replace_object(
+        &self,
+        principal: &str,
+        cal_id: &str,
+        object_id: &str,
+        object: CalendarObject,
+        old: &str,
+        deleted: bool,
+    ) -> Result<(), Error> {
+        let mut tx = self
+            .db
+            .begin_with(BEGIN_IMMEDIATE)
+            .await
+            .map_err(crate::Error::from)?;
+        let calendar = Self::get_calendar_impl(&mut *tx, principal, cal_id, true).await?;
+        if calendar.subscription_url.is_some() {
+            return Err(Error::ReadOnly);
+        }
+        let inner = object.get_inner().get_inner();
+        let first_occurence = inner
+            .get_first_occurence()
+            .as_ref()
+            .map(DateTime::date_naive);
+        let replaced = sqlx::query(
+            "UPDATE calendarobjects SET uid = ?, ics = ?, first_occurence = date(?), last_occurence = date(?), etag = ?, object_type = ?, updated_at = datetime() WHERE (principal, cal_id, id) = (?, ?, ?) AND ics = ? AND (deleted_at IS NOT NULL) = ?",
+        )
+        .bind(object.get_uid())
+        .bind(object.get_ics())
+        .bind(first_occurence)
+        .bind(inner.get_last_occurence())
+        .bind(object.get_etag())
+        .bind(object.get_object_type() as u8)
+        .bind(principal)
+        .bind(cal_id)
+        .bind(object_id)
+        .bind(old)
+        .bind(deleted)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::Error::from)?;
+        if replaced.rows_affected() == 0 {
+            return Err(Error::Changed);
+        }
+        if deleted {
+            tx.commit().await.map_err(crate::Error::from)?;
+            return Ok(());
+        }
+        let sync_token =
+            Self::log_object_operation(&mut tx, principal, cal_id, object_id, ChangeOperation::Add)
+                .await?;
+        tx.commit().await.map_err(crate::Error::from)?;
+        self.send_push_notification(
+            CollectionOperationInfo::Content { sync_token },
+            calendar.push_topic,
+        );
+        Ok(())
+    }
+
     #[instrument]
     async fn delete_object(
         &self,

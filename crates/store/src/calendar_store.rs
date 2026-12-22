@@ -107,6 +107,17 @@ pub trait CalendarWriteStore: Send + Sync + 'static {
         )
         .await
     }
+    /// Replaces the text `old` of an object, live or in the trash (`deleted`), where it
+    /// stays. [`Error::Changed`] when the object holds something else by now.
+    async fn replace_object(
+        &self,
+        principal: &str,
+        cal_id: &str,
+        object_id: &str,
+        object: CalendarObject,
+        old: &str,
+        deleted: bool,
+    ) -> Result<(), Error>;
     async fn delete_object(
         &self,
         principal: &str,

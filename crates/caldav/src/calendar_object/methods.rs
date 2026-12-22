@@ -82,8 +82,9 @@ pub async fn put_event<C: CalendarStore>(
         if_match = None;
     }
 
+    // What the client meant to replace.
+    let mut expected = None;
     if if_match.is_some() || if_none_match.is_some() {
-        // TODO: Put into transaction?
         let existing = match cal_store
             .get_object(&principal, &calendar_id, &object_id, false)
             .await
@@ -113,6 +114,9 @@ pub async fn put_event<C: CalendarStore>(
                     .is_some_and(|etag| !if_none_match.precondition_passes(etag))
             {
                 return Err(Error::DavError(rustical_dav::Error::PreconditionFailed));
+            }
+            if if_match.is_some() {
+                expected = Some(existing);
             }
         }
         // No existing object but we still expect a match
@@ -146,9 +150,16 @@ pub async fn put_event<C: CalendarStore>(
         }
     };
     let etag = object.get_etag();
-    cal_store
-        .put_object(&principal, &calendar_id, &object_id, object, true)
-        .await?;
+    if let Some(old) = expected {
+        let old = old.get_ics();
+        cal_store
+            .replace_object(&principal, &calendar_id, &object_id, object, old, false)
+            .await?;
+    } else {
+        cal_store
+            .put_object(&principal, &calendar_id, &object_id, object, true)
+            .await?;
+    }
 
     let mut headers = HeaderMap::new();
     headers.insert(

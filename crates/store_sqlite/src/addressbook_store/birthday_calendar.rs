@@ -457,6 +457,19 @@ impl CalendarWriteStore for SqliteAddressbookStore {
     }
 
     #[instrument]
+    async fn replace_object(
+        &self,
+        _principal: &str,
+        _cal_id: &str,
+        _object_id: &str,
+        _object: CalendarObject,
+        _old: &str,
+        _deleted: bool,
+    ) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    #[instrument]
     async fn delete_object(
         &self,
         _principal: &str,

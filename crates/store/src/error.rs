@@ -12,6 +12,9 @@ pub enum Error {
     #[error("Resource already exists and overwrite=false")]
     AlreadyExists,
 
+    #[error("Changed since it was read")]
+    Changed,
+
     #[error("Read-only")]
     ReadOnly,
 
@@ -37,6 +40,7 @@ impl Error {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::AlreadyExists => StatusCode::CONFLICT,
+            Self::Changed => StatusCode::PRECONDITION_FAILED,
             Self::ReadOnly => StatusCode::FORBIDDEN,
             Self::InvalidPrincipalId | Self::InvalidPrincipalType(_) => StatusCode::BAD_REQUEST,
             Self::IcalError(_err) => StatusCode::INTERNAL_SERVER_ERROR,

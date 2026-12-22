@@ -204,6 +204,20 @@ impl CalendarWriteStore for CombinedCalendarStore {
             .await
     }
 
+    async fn replace_object(
+        &self,
+        principal: &str,
+        cal_id: &str,
+        object_id: &str,
+        object: CalendarObject,
+        old: &str,
+        deleted: bool,
+    ) -> Result<(), crate::Error> {
+        self.store_for_id(cal_id)
+            .replace_object(principal, cal_id, object_id, object, old, deleted)
+            .await
+    }
+
     async fn delete_object(
         &self,
         principal: &str,
