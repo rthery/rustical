@@ -229,7 +229,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             write(
                 "event_update",
                 "Update an event",
-                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. `attendees` replaces the guest list of an event the user organizes. Nothing is mailed: added or removed guests are not told. Single occurrences cannot be edited.",
+                "Changes fields of an event, a recurring one as a whole series. Moving it is a new `start` (the length is kept) and optionally `end`, in the event's kind: RFC 3339 for timed events, dates for all-day ones. An empty location or description removes it. `attendees` replaces the guest list of an event the user organizes. Nothing is mailed: added guests are told with invitation_send, removed guests are not told and can no longer be. Single occurrences cannot be edited.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2102,7 +2102,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let now = stamp();
         added.push(line("DTSTAMP", now.clone()));
         added.push(line("LAST-MODIFIED", now));
-        added.push(line("SEQUENCE", (sequence + 1).to_string()));
+        // A guest list change alone keeps it, so answers to the mail already out still count.
+        let revised =
+            title.is_some() || location.is_some() || description.is_some() || when.is_some();
+        if revised {
+            added.push(line("SEQUENCE", (sequence + 1).to_string()));
+        }
         let replaced = |name: &str| match name {
             "SUMMARY" => title.is_some(),
             "LOCATION" => location.is_some(),
@@ -2110,7 +2115,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             "DTSTART" | "DTEND" | "DURATION" => when.is_some(),
             "ATTENDEE" => guests.is_some(),
             "ORGANIZER" => no_organizer,
-            "DTSTAMP" | "LAST-MODIFIED" | "SEQUENCE" => true,
+            "DTSTAMP" | "LAST-MODIFIED" => true,
+            "SEQUENCE" => revised,
             _ => false,
         };
         let mut nested = 0usize;

@@ -1835,6 +1835,7 @@ async fn guests_are_stored_without_a_mail() {
     assert!(stored.contains("mailto:dan@example.net"), "{stored}");
     assert!(!stored.contains("cyd@"), "{stored}");
     assert_eq!(stored.matches("ORGANIZER").count(), 1, "{stored}");
+    assert!(!stored.contains("SEQUENCE:1"), "{stored}");
     assert_eq!(ctx.sent().len(), 0);
 
     ok(
