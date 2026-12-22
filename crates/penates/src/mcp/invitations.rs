@@ -991,14 +991,24 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         .await
     }
 
-    /// The user's own events with one of `uids`, writable calendars only.
-    async fn own_events(&self, p: &Principal, uids: &[&str]) -> Result<Own, ToolError> {
+    /// The user's own events with one of `uids`, writable calendars only. With `organizer`,
+    /// also those they organize in a shared calendar, so that answers to them count.
+    async fn own_events(
+        &self,
+        p: &Principal,
+        uids: &[&str],
+        organizer: Option<&str>,
+    ) -> Result<Own, ToolError> {
         let mut out = Own::default();
         if uids.is_empty() {
             return Ok(out);
         }
-        for cal in self.calendars(p).await? {
-            if cal.principal != p.id
+        let mut calendars = self.calendars(p).await?;
+        // The user's own copy of an event wins.
+        calendars.sort_by_key(|c| c.principal != p.id);
+        for cal in calendars {
+            let shared = cal.principal != p.id;
+            if (shared && organizer.is_none())
                 || !holds_events(&cal)
                 || cal.subscription_url.is_some()
                 || self.cal.is_read_only(&cal.id)
@@ -1017,6 +1027,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 }
                 let calendar = Parsed::read_own(object.get_ics())
                     .filter(|_| object.get_object_type() == CalendarObjectType::Event);
+                if shared && calendar.as_ref().and_then(Parsed::organizer).as_deref() != organizer {
+                    continue;
+                }
                 let uid = uid.to_owned();
                 let Some(calendar) = calendar else {
                     out.taken.insert(uid);
@@ -1424,7 +1437,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let Own {
             events: mut stored,
             taken,
-        } = self.own_events(&p, &uids).await?;
+        } = self.own_events(&p, &uids, Some(&me)).await?;
         let answers = self.apply_replies(&received, &mut stored, &me).await?;
 
         let mut unreadable = 0;
@@ -1499,7 +1512,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         request: &Request,
     ) -> Result<Option<Stored>, ToolError> {
         let uid = request.calendar.uid();
-        let mut own = self.own_events(p, &[uid]).await?;
+        let mut own = self.own_events(p, &[uid], None).await?;
         let stored = own.events.remove(uid);
         if own.taken.contains(uid) {
             return Err(invalid("the calendar has something else with the same id"));

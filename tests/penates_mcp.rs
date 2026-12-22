@@ -2318,3 +2318,35 @@ async fn a_removed_guest_who_was_mailed_can_be_sent_a_cancellation() {
     let mails = ctx.sent().clone();
     assert!(sequence(&mails[2]) > sequence(&mails[1]), "{mails:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_an_invitation_from_a_group_calendar_is_recorded() {
+    let ctx = setup().await;
+    let _cookie = ctx.ann().await;
+    let a = &ctx.app;
+    ok(a, "cyd", "calendars_list", json!({})).await;
+    ctx.calendar("cyd", "family", None).await;
+    ctx.principals.add_membership("ann", "cyd").await.unwrap();
+    let made = ok(
+        a,
+        "ann",
+        "event_create",
+        json!({"calendar_id": "cyd/family", "title": "Picnic", "start": "2035-06-12T12:00:00+02:00",
+               "end": "2035-06-12T14:00:00+02:00", "attendees": ["bob@example.net"]}),
+    )
+    .await;
+    let uid = made["uid"].as_str().unwrap().to_owned();
+    let reply = answer("ACCEPTED", 0, "20260104T080000Z").replace("dinner-1", &uid);
+    ctx.receive("bob@example.net", "REPLY", &reply);
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["answers"][0]["applied"], true, "{listed}");
+    assert_eq!(listed["answers"][0]["calendar_id"], "cyd/family");
+    let got = ok(
+        a,
+        "ann",
+        "event_get",
+        json!({"calendar_id": "cyd/family", "uid": uid}),
+    )
+    .await;
+    assert_eq!(got["attendees"][0]["status"], "ACCEPTED", "{got}");
+}
