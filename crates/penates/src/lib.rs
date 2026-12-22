@@ -68,6 +68,15 @@ pub struct StorageConfig {
     pub hot: PathBuf,
 }
 
+/// `[nuntium]`: the mail service, which sends and receives invitations. Without it the
+/// invitation tools are off.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NuntiumConfig {
+    /// The uid it runs as; its socket is in `atrium.socket_dir`.
+    pub uid: u32,
+}
+
 /// Filesystem path of a `data_store.sqlite.db_url`, `None` for an in-memory database.
 #[must_use]
 pub fn sqlite_path(db_url: &str) -> Option<PathBuf> {
@@ -115,6 +124,8 @@ pub struct Penates<AP: AuthenticationProvider> {
     public_origin: String,
     origin: HeaderValue,
     known_users: Mutex<Vec<i64>>,
+    socket_dir: PathBuf,
+    nuntium_uid: Option<u32>,
 }
 
 impl<AP: AuthenticationProvider> std::fmt::Debug for Penates<AP> {
@@ -142,6 +153,8 @@ impl<AP: AuthenticationProvider> Penates<AP> {
         ));
         Ok(Self {
             atrium_url: atrium.url,
+            socket_dir: atrium.socket_dir,
+            nuntium_uid: None,
             sessions,
             db,
             auth_provider,
@@ -151,6 +164,13 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             origin,
             known_users: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Turns the invitation tools on.
+    #[must_use]
+    pub fn with_nuntium(mut self, nuntium: Option<NuntiumConfig>) -> Self {
+        self.nuntium_uid = nuntium.map(|n| n.uid);
+        self
     }
 
     #[must_use]

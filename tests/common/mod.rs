@@ -69,6 +69,7 @@ pub fn rustical_process(
                     maintenance: Default::default(),
                     atrium: None,
                     storage: None,
+                    nuntium: None,
                 },
                 Some(cloned_start_notify),
                 false,

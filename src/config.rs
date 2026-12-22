@@ -6,7 +6,7 @@ use reqwest::Url;
 use rustical_caldav::CalDavConfig;
 use rustical_frontend::FrontendConfig;
 use rustical_oidc::OidcConfig;
-use rustical_penates::{AtriumConfig, StorageConfig};
+use rustical_penates::{AtriumConfig, NuntiumConfig, StorageConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -282,4 +282,6 @@ pub struct Config {
     pub atrium: Option<AtriumConfig>,
     #[serde(default, skip_serializing)]
     pub storage: Option<StorageConfig>,
+    #[serde(default, skip_serializing)]
+    pub nuntium: Option<NuntiumConfig>,
 }

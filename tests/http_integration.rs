@@ -100,6 +100,7 @@ async fn test_initial_setup() {
                 maintenance: Default::default(),
                 atrium: None,
                 storage: None,
+                nuntium: None,
             },
         )
         .await
@@ -132,6 +133,7 @@ async fn test_initial_setup() {
                 maintenance: Default::default(),
                 atrium: None,
                 storage: None,
+                nuntium: None,
             },
         )
         .await
@@ -241,6 +243,7 @@ async fn test_principal_impersonation() {
             maintenance: Default::default(),
             atrium: None,
             storage: None,
+            nuntium: None,
         };
 
         // Create principal

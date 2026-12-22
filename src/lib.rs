@@ -298,12 +298,10 @@ async fn start_penates<AP: AuthenticationProvider>(
         .as_deref()
         .ok_or_else(|| anyhow!("[atrium] needs http.public_origin"))?;
     let db = rustical_penates::open_db(&path)?;
-    let penates = Arc::new(rustical_penates::Penates::new(
-        db,
-        atrium,
-        principal_store,
-        public_origin,
-    )?);
+    let penates = Arc::new(
+        rustical_penates::Penates::new(db, atrium, principal_store, public_origin)?
+            .with_nuntium(config.nuntium),
+    );
     let push = penates.sessions().start().await?;
     Ok(Some((penates, push)))
 }

@@ -1,7 +1,7 @@
 //! `/mcp` in Penates mode: calendars, events and contacts as the token's user.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
@@ -17,7 +17,7 @@ use rustical::get_data_stores;
 use rustical_caldav::CalDavConfig;
 use rustical_frontend::FrontendConfig;
 use rustical_ical::CalendarObjectType;
-use rustical_penates::Penates;
+use rustical_penates::{NuntiumConfig, Penates};
 use rustical_store::auth::AuthenticationProvider;
 use rustical_store::{
     Addressbook, AddressbookWriteStore, Calendar, CalendarMetadata, CalendarReadStore,
@@ -89,7 +89,47 @@ fn fake_atrium(dir: &Path) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// What Nuntium's socket was asked, and what it holds.
+#[derive(Default)]
+struct Mail {
+    sent: Vec<Value>,
+    inbox: Vec<Value>,
+    refusal: Option<&'static str>,
+}
+
+/// Nuntium's socket: every user's mailbox is `<name>@example.org`.
+fn fake_nuntium(dir: &Path, mail: Arc<Mutex<Mail>>) -> tokio::task::JoinHandle<()> {
+    let listener = bind_socket(&socket_path(dir, "nuntium")).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request: Value = read_message(&mut stream).await.unwrap();
+            let reply = {
+                let mut mail = mail.lock().unwrap();
+                match request["op"].as_str().unwrap() {
+                    "itip_address" if request["user_id"] == 1 => {
+                        Reply::Ok(json!("Ann@example.org"))
+                    }
+                    "itip_address" => Reply::Ok(json!("bob@example.org")),
+                    "list_itip" => Reply::Ok(json!(mail.inbox)),
+                    "send_itip" => {
+                        if let Some(refusal) = mail.refusal {
+                            Reply::Error(refusal.into())
+                        } else {
+                            mail.sent.push(request["args"].clone());
+                            Reply::Ok(json!({"message_id": "x", "saved_to_sent": true}))
+                        }
+                    }
+                    _ => Reply::Error("not_allowed".into()),
+                }
+            };
+            write_message(&mut stream, &reply).await.unwrap();
+        }
+    })
+}
+
 struct Ctx {
+    mail: Arc<Mutex<Mail>>,
     app: axum::Router,
     principals: Arc<rustical_store_sqlite::SqlitePrincipalStore>,
     cal_store: Arc<rustical_store_sqlite::SqliteCalendarStore>,
@@ -144,7 +184,13 @@ async fn setup() -> Ctx {
         socket_dir: dir.path().to_path_buf(),
         uid: penates_core::effective_uid(),
     };
-    let penates = Arc::new(Penates::new(db, atrium, principals.clone(), ORIGIN).unwrap());
+    let penates = Arc::new(
+        Penates::new(db, atrium, principals.clone(), ORIGIN)
+            .unwrap()
+            .with_nuntium(Some(NuntiumConfig {
+                uid: penates_core::effective_uid(),
+            })),
+    );
     let push = penates.sessions().start().await.unwrap();
     let mcp = penates
         .mcp_server(addr_store.clone(), cal_store.clone())
@@ -167,13 +213,16 @@ async fn setup() -> Ctx {
     );
     let app = penates.wrap(app, Some(mcp), None).unwrap();
     let atrium = fake_atrium(dir.path());
+    let mail = Arc::new(Mutex::new(Mail::default()));
+    let nuntium = fake_nuntium(dir.path(), Arc::clone(&mail));
     Ctx {
+        mail,
         app,
         principals,
         cal_store,
         addr_store,
         _dir: dir,
-        tasks: vec![push, atrium],
+        tasks: vec![push, atrium, nuntium],
     }
 }
 
@@ -329,6 +378,7 @@ async fn tools_list_marks_reads_and_confirms_writes() {
         "free_busy",
         "contacts_search",
         "contact_get",
+        "invitations_list",
     ];
     let writes = [
         "event_create",
@@ -336,6 +386,8 @@ async fn tools_list_marks_reads_and_confirms_writes() {
         "event_delete",
         "contact_create",
         "contact_update",
+        "invitation_send",
+        "invitation_respond",
     ];
     let tools = tools.as_array().unwrap();
     assert_eq!(tools.len(), reads.len() + writes.len());
@@ -348,6 +400,12 @@ async fn tools_list_marks_reads_and_confirms_writes() {
             assert!(writes.contains(&name), "{name}");
             assert_eq!(tool["annotations"]["readOnlyHint"], json!(false), "{name}");
             assert!(tool["_meta"]["penates/confirm"].is_string(), "{name}");
+            let open_world = name.starts_with("invitation_");
+            assert_eq!(
+                tool["annotations"]["openWorldHint"],
+                json!(open_world),
+                "{name}"
+            );
         }
     }
     assert!(
@@ -1014,4 +1072,461 @@ async fn contacts_create_search_get_update() {
         .unwrap_err()
         .contains("not an email")
     );
+}
+
+/// An event of Ann's with two guests, as a phone writes it.
+const DINNER: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phone//EN\r\n\
+BEGIN:VEVENT\r\nUID:dinner-1\r\nDTSTAMP:20260101T080000Z\r\n\
+DTSTART;TZID=Europe/Paris:20350612T193000\r\nDTEND;TZID=Europe/Paris:20350612T220000\r\n\
+SUMMARY:Dinner\\, at home\r\nLOCATION:Kitchen\r\nSEQUENCE:2\r\n\
+ORGANIZER;CN=Ann:mailto:ann@example.org\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@example.org\r\n\
+ATTENDEE;CN=Bob;X-PHONE=1;PARTSTAT=NEEDS-ACTION:mailto:Bob@example.net\r\n\
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:cyd@example.net\r\n\
+X-PRIVATE:secret\r\nCOMMENT:for me\r\n\
+BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:buy wine\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+const DINNER_START: &str = "2035-06-12T19:30:00+02:00";
+
+async fn put(app: &axum::Router, cookie: &str, uid: &str, ics: &str) {
+    let req = Request::put(format!("/caldav/principal/ann/home/{uid}.ics"))
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "text/calendar")
+        .body(Body::from(ics.to_owned()))
+        .unwrap();
+    let res = send(app, req).await;
+    assert!(res.status().is_success(), "{}", res.status());
+}
+
+impl Ctx {
+    /// Ann signed in with her calendar; returns her cookie.
+    async fn ann(&self) -> String {
+        ok(&self.app, "ann", "calendars_list", json!({})).await;
+        self.calendar("ann", "home", None).await;
+        sign_in(&self.app).await
+    }
+
+    async fn stored(&self, id: &str) -> String {
+        let object = self
+            .cal_store
+            .get_object("ann", "home", id, false)
+            .await
+            .unwrap();
+        object.get_ics().replace("\r\n ", "")
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        self.mail.lock().unwrap().sent.clone()
+    }
+
+    fn receive(&self, from: &str, method: &str, ics: &str) -> String {
+        let mut mail = self.mail.lock().unwrap();
+        let id = format!("m{}", mail.inbox.len());
+        // Newest first, as Nuntium lists them.
+        mail.inbox.insert(
+            0,
+            json!({"id": id, "date": "2026-12-20T10:00:00Z", "from": from, "method": method, "ics": ics}),
+        );
+        id
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_leaves_only_from_the_tool() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    put(a, &cookie, "dinner-1", &DINNER.replace("Kitchen", "Garden")).await;
+    ok(
+        a,
+        "ann",
+        "event_update",
+        json!({"calendar_id": "ann/home", "uid": "dinner-1", "location": "Terrace"}),
+    )
+    .await;
+    assert_eq!(ctx.sent().len(), 0);
+
+    let args = |change: Value| {
+        let mut args = json!({
+            "calendar_id": "ann/home", "uid": "dinner-1", "kind": "invitation",
+            "title": "Dinner, at home", "start": DINNER_START, "recipients": ["bob@example.net"],
+        });
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    for (change, reason) in [
+        (json!({"title": "Lunch"}), "title and start"),
+        (json!({"start": "2035-06-12T19:30:00Z"}), "title and start"),
+        (
+            json!({"recipients": ["bob@example.net", "eve@example.net"]}),
+            "not a guest",
+        ),
+        (json!({"recipients": ["ann@example.org"]}), "not a guest"),
+        (json!({"recipients": []}), "recipients"),
+        (
+            json!({"recipients": ["bob@example.net\r\nBcc: x@y"]}),
+            "plain email",
+        ),
+        (json!({"kind": "cancellation"}), "still planned"),
+    ] {
+        let refused = call(a, "ann", "invitation_send", args(change))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(reason), "{refused}");
+    }
+    // Bob reads Ann's calendar as a member, but the event is not his.
+    assert!(
+        call(a, "bob", "invitation_send", args(json!({})))
+            .await
+            .is_err()
+    );
+    assert_eq!(ctx.sent().len(), 0);
+
+    let sent = ok(
+        a,
+        "ann",
+        "invitation_send",
+        args(json!({"start": "2035-06-12T17:30:00Z"})),
+    )
+    .await;
+    assert_eq!(sent["sent"], json!(true));
+    let mail = ctx.sent().remove(0);
+    assert_eq!(mail["method"], "REQUEST");
+    assert_eq!(mail["recipients"], json!(["bob@example.net"]));
+    let ics = mail["ics"].as_str().unwrap().replace("\r\n ", "");
+    for part in [
+        "METHOD:REQUEST\r\n",
+        "UID:dinner-1",
+        "SEQUENCE:3",
+        "LOCATION:Terrace",
+        "BEGIN:VTIMEZONE",
+        "TZID:Europe/Paris",
+        "DTSTART;TZID=Europe/Paris:20350612T193000",
+        "ORGANIZER;CN=Ann:mailto:ann@example.org",
+        "ATTENDEE;CN=Bob;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:Bob@example.net",
+    ] {
+        assert!(ics.contains(part), "{part} missing in {ics}");
+    }
+    for private in ["VALARM", "buy wine", "X-PRIVATE", "X-PHONE", "COMMENT"] {
+        assert!(!ics.contains(private), "{private} in {ics}");
+    }
+    assert!(!ics.contains("20260101T080000Z"), "{ics}");
+
+    ok(
+        a,
+        "ann",
+        "event_delete",
+        json!({"calendar_id": "ann/home", "uid": "dinner-1"}),
+    )
+    .await;
+    assert_eq!(ctx.sent().len(), 1);
+    assert!(
+        call(a, "ann", "invitation_send", args(json!({})))
+            .await
+            .unwrap_err()
+            .contains("cancelled or deleted")
+    );
+    ok(
+        a,
+        "ann",
+        "invitation_send",
+        args(json!({"kind": "cancellation"})),
+    )
+    .await;
+    let mail = ctx.sent().remove(1);
+    assert_eq!(mail["method"], "CANCEL");
+    let ics = mail["ics"].as_str().unwrap();
+    assert!(
+        ics.contains("METHOD:CANCEL")
+            && ics.contains("STATUS:CANCELLED")
+            && ics.contains("SEQUENCE:4"),
+        "{ics}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_without_an_answer_is_not_called_a_failure() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    put(&ctx.app, &cookie, "dinner-1", DINNER).await;
+    let args = json!({
+        "calendar_id": "ann/home", "uid": "dinner-1", "kind": "invitation",
+        "title": "Dinner, at home", "start": DINNER_START, "recipients": ["bob@example.net"],
+    });
+    ctx.mail.lock().unwrap().refusal = Some("timed_out");
+    let sent = ok(&ctx.app, "ann", "invitation_send", args.clone()).await;
+    assert_eq!(sent["sent"], "unknown");
+    ctx.mail.lock().unwrap().refusal = Some("too many invitations today: nothing was sent");
+    let refused = call(&ctx.app, "ann", "invitation_send", args)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("nothing was sent"), "{refused}");
+}
+
+/// Bob's answer to the dinner.
+fn answer(partstat: &str, sequence: u32, stamp: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mail//EN\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\n\
+         UID:dinner-1\r\nDTSTAMP:{stamp}\r\nSEQUENCE:{sequence}\r\nORGANIZER:mailto:ann@example.org\r\n\
+         ATTENDEE;PARTSTAT={partstat}:mailto:bob@example.net\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guests_answer_updates_their_status_once() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let before = ctx.stored("dinner-1").await;
+    let list = || ok(a, "ann", "invitations_list", json!({}));
+
+    // Someone else's mail, a stranger, an answer to an older version, a date in the future.
+    ctx.receive(
+        "eve@example.net",
+        "REPLY",
+        &answer("DECLINED", 2, "20260102T080000Z"),
+    );
+    ctx.receive(
+        "eve@example.net",
+        "REPLY",
+        &answer("DECLINED", 2, "20260102T080000Z").replace("bob@", "eve@"),
+    );
+    ctx.receive(
+        "bob@example.net",
+        "REPLY",
+        &answer("DECLINED", 2, "20990102T080000Z"),
+    );
+    assert_eq!(list().await["answers"], json!([]));
+    ctx.receive(
+        "bob@example.net",
+        "REPLY",
+        &answer("DECLINED", 1, "20260102T080000Z"),
+    );
+    assert_eq!(list().await["answers"][0]["applied"], json!(false));
+    assert_eq!(ctx.stored("dinner-1").await, before);
+
+    ctx.mail.lock().unwrap().inbox.clear();
+    // Delivered in the wrong order: the later answer stands.
+    ctx.receive(
+        "Bob@example.net",
+        "REPLY",
+        &answer("ACCEPTED", 2, "20260104T080000Z"),
+    );
+    ctx.receive(
+        "bob@example.net",
+        "REPLY",
+        &answer("TENTATIVE", 2, "20260103T080000Z"),
+    );
+    let listed = list().await;
+    assert_eq!(listed["answers"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["answers"][0]["answer"], "accepted");
+    let after = ctx.stored("dinner-1").await;
+    assert!(
+        after.contains("PARTSTAT=ACCEPTED;X-PENATES-REPLY=20260104T080000Z:mailto:Bob@example.net"),
+        "{after}"
+    );
+    assert!(
+        after.contains("PARTSTAT=NEEDS-ACTION:mailto:cyd@example.net"),
+        "{after}"
+    );
+    assert!(
+        after.contains("buy wine") && after.contains("X-PRIVATE:secret"),
+        "{after}"
+    );
+    let shown = ok(
+        a,
+        "ann",
+        "event_get",
+        json!({"calendar_id": "ann/home", "uid": "dinner-1"}),
+    )
+    .await;
+    assert_eq!(shown["attendees"][1]["status"], "ACCEPTED");
+    assert_eq!(list().await["answers"], json!([]));
+    assert_eq!(ctx.stored("dinner-1").await, after);
+    assert_eq!(ctx.sent().len(), 0);
+}
+
+/// Bob invites Ann.
+const LUNCH: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mail//EN\r\nMETHOD:REQUEST\r\n\
+BEGIN:VEVENT\r\nUID:lunch-1\r\nDTSTAMP:20260101T080000Z\r\nDTSTART:20350701T100000Z\r\n\
+DTEND:20350701T110000Z\r\nSUMMARY:Lunch\r\nSEQUENCE:0\r\nATTACH:https://evil.example/x\r\n\
+ORGANIZER;CN=Bob:mailto:bob@example.net\r\n\
+ATTENDEE;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:ann@example.org\r\n\
+ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.net\r\n\
+BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+
+fn respond(id: &str, answer: &str) -> Value {
+    json!({"id": id, "calendar_id": "ann/home", "answer": answer, "title": "Lunch",
+           "start": "2035-07-01T10:00:00Z", "organizer": "bob@example.net"})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_invitation_lands_in_the_calendar() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    let list = || ok(a, "ann", "invitations_list", json!({"since": "2026-12-01"}));
+    let id = ctx.receive("bob@example.net", "REQUEST", LUNCH);
+    ctx.receive(
+        "eve@example.net",
+        "REQUEST",
+        &LUNCH
+            .replace("ann@example.org", "cyd@example.net")
+            .replace("lunch-1", "other"),
+    );
+    ctx.receive(
+        "eve@example.net",
+        "REQUEST",
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\n",
+    );
+    let listed = list().await;
+    assert_eq!(listed["open"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["unreadable"], 2);
+    let open = &listed["open"][0];
+    assert_eq!(
+        (&open["id"], &open["title"], &open["organizer"]),
+        (&json!(id), &json!("Lunch"), &json!("bob@example.net"))
+    );
+    assert_eq!(open["start"], "2035-07-01T10:00:00Z");
+
+    for (key, wrong) in [
+        ("title", "Party"),
+        ("start", "2035-07-02T10:00:00Z"),
+        ("organizer", "eve@example.net"),
+    ] {
+        let mut args = respond(&id, "accepted");
+        args[key] = json!(wrong);
+        assert!(
+            call(a, "ann", "invitation_respond", args).await.is_err(),
+            "{key}"
+        );
+    }
+    ctx.mail.lock().unwrap().refusal = Some("the mail server cannot be reached");
+    assert!(
+        call(a, "ann", "invitation_respond", respond(&id, "accepted"))
+            .await
+            .is_err()
+    );
+    ctx.mail.lock().unwrap().refusal = None;
+    assert_eq!(list().await["open"].as_array().unwrap().len(), 1);
+    assert!(
+        ctx.cal_store
+            .get_object("ann", "home", "lunch-1", false)
+            .await
+            .is_err()
+    );
+
+    let done = ok(a, "ann", "invitation_respond", respond(&id, "accepted")).await;
+    assert_eq!(
+        (&done["sent"], &done["answer"]),
+        (&json!(true), &json!("accepted"))
+    );
+    let mail = ctx.sent().remove(0);
+    assert_eq!(mail["method"], "REPLY");
+    assert_eq!(mail["recipients"], json!(["bob@example.net"]));
+    let ics = mail["ics"].as_str().unwrap();
+    assert!(
+        ics.contains("ATTENDEE;PARTSTAT=ACCEPTED:mailto:ann@example.org"),
+        "{ics}"
+    );
+    assert_eq!(ics.matches("ATTENDEE").count(), 1, "{ics}");
+    let stored = ctx.stored("lunch-1").await;
+    assert!(
+        stored.contains("PARTSTAT=ACCEPTED:mailto:ann@example.org"),
+        "{stored}"
+    );
+    for foreign in ["METHOD", "VALARM", "ATTACH", "RSVP"] {
+        assert!(!stored.contains(foreign), "{foreign} in {stored}");
+    }
+    assert_eq!(list().await["open"], json!([]));
+
+    // Ann adds an alarm, Bob moves the lunch, Ann declines.
+    let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nDESCRIPTION:go\r\nEND:VALARM\r\nEND:VEVENT";
+    put(
+        a,
+        &cookie,
+        "lunch-1",
+        &ctx.stored("lunch-1").await.replace("END:VEVENT", alarm),
+    )
+    .await;
+    let moved = LUNCH
+        .replace("SEQUENCE:0", "SEQUENCE:1")
+        .replace("0701T1", "0702T1");
+    let later = ctx.receive("bob@example.net", "REQUEST", &moved);
+    let listed = list().await;
+    assert_eq!(listed["open"][0]["id"], json!(later));
+    assert_eq!(listed["open"][0]["changes_event_in"], "ann/home");
+    let mut args = respond(&later, "declined");
+    args["start"] = json!("2035-07-02T10:00:00Z");
+    ok(a, "ann", "invitation_respond", args).await;
+    let stored = ctx.stored("lunch-1").await;
+    for part in [
+        "20350702T100000Z",
+        "PARTSTAT=DECLINED:mailto:ann",
+        "TRANSP:TRANSPARENT",
+        "DESCRIPTION:go",
+    ] {
+        assert!(stored.contains(part), "{part} missing in {stored}");
+    }
+    let old = call(a, "ann", "invitation_respond", respond(&id, "accepted"))
+        .await
+        .unwrap_err();
+    assert!(old.contains("outdated"), "{old}");
+
+    // Bob cancels: Ann is told, nothing is deleted. Eve cannot cancel for him.
+    let cancel = moved
+        .replace("METHOD:REQUEST", "METHOD:CANCEL")
+        .replace("SEQUENCE:1", "SEQUENCE:2");
+    ctx.receive("eve@example.net", "CANCEL", &cancel);
+    assert_eq!(list().await["cancelled"], json!([]));
+    ctx.receive("bob@example.net", "CANCEL", &cancel);
+    assert_eq!(list().await["cancelled"][0]["uid"], "lunch-1");
+    ctx.stored("lunch-1").await;
+
+    // Deleted, then invited again.
+    ok(
+        a,
+        "ann",
+        "event_delete",
+        json!({"calendar_id": "ann/home", "uid": "lunch-1"}),
+    )
+    .await;
+    let again = ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("SEQUENCE:0", "SEQUENCE:3"),
+    );
+    ok(a, "ann", "invitation_respond", respond(&again, "tentative")).await;
+    assert!(
+        ctx.stored("lunch-1")
+            .await
+            .contains("PARTSTAT=TENTATIVE:mailto:ann")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_cannot_take_over_another_event() {
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    let a = &ctx.app;
+    put(a, &cookie, "dinner-1", DINNER).await;
+    let before = ctx.stored("dinner-1").await;
+    let id = ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("lunch-1", "dinner-1"),
+    );
+    let listed = ok(a, "ann", "invitations_list", json!({})).await;
+    assert_eq!(listed["open"][0]["answerable"], json!(false));
+    let refused = call(a, "ann", "invitation_respond", respond(&id, "accepted"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("same id"), "{refused}");
+    assert_eq!(ctx.sent().len(), 0);
+    assert_eq!(ctx.stored("dinner-1").await, before);
 }

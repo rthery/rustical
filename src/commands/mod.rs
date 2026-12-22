@@ -38,6 +38,7 @@ pub fn cmd_gen_config(_args: GenConfigArgs) -> anyhow::Result<()> {
         maintenance: MaintenanceConfig::default(),
         atrium: None,
         storage: None,
+        nuntium: None,
     };
     let generated_config = toml::to_string(&config)?;
     println!("{generated_config}");
