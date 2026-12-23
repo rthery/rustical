@@ -17,6 +17,7 @@ use rustical_store_sqlite::{SqliteDavPushStore, create_db_pool};
 use setup_tracing::setup_tracing;
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Receiver;
@@ -68,11 +69,12 @@ pub struct SnapshotArgs {
 }
 
 #[allow(clippy::missing_errors_doc)]
-pub fn cmd_snapshot(args: &SnapshotArgs, config: &Config) -> Result<()> {
+pub fn cmd_snapshot(args: &SnapshotArgs, config: &Config, config_path: &str) -> Result<()> {
     let DataStoreConfig::Sqlite(SqliteDataStoreConfig { db_url, .. }) = &config.data_store;
     let path = rustical_penates::sqlite_path(db_url)
         .ok_or_else(|| anyhow!("data_store.sqlite.db_url is not a file"))?;
-    Ok(penates_core::db::snapshot_command(path, &args.dir)?)
+    let kept = penates_core::seal::Kept::new("diarium", Some(Path::new(config_path)));
+    Ok(penates_core::db::snapshot_command(path, &args.dir, &kept)?)
 }
 
 #[allow(clippy::missing_errors_doc)]

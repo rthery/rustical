@@ -74,6 +74,7 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
                         id: id.to_owned(),
                         name: id.to_owned(),
                         url: format!("https://{id}.test/"),
+                        latin_icons: false,
                     });
                     write_message(&mut stream, &Reply::Ok(list.to_vec()))
                         .await
@@ -801,7 +802,7 @@ async fn anyone_can_read_the_app_manifest_and_a_signed_in_page_links_it() {
     let res = send(&ctx.app, get("/manifest.webmanifest", None)).await;
     assert_eq!(res.status(), StatusCode::OK);
     let manifest = body_text(res).await;
-    assert!(manifest.contains(r#""name":"Diarium""#), "{manifest}");
+    assert!(manifest.contains(r#""name":"Calendar""#), "{manifest}");
     let icon = manifest.split("\"src\":\"").nth(1).unwrap();
     let icon = icon.split('"').next().unwrap();
     assert_eq!(

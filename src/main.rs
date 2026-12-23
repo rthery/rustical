@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
         }
         Command::Snapshot(snapshot_args) => {
             let config: Config = parse_config()?;
-            cmd_snapshot(&snapshot_args, &config)
+            cmd_snapshot(&snapshot_args, &config, &args.config_file)
         }
         Command::Serve => {
             let config: Config = parse_config()?;

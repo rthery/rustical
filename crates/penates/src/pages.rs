@@ -26,7 +26,7 @@ fn page(
     let main = html! {
         div class="auth" {
             div class="auth__head" {
-                (glyph(crate::SERVICE, "Diarium"))
+                (glyph(crate::SERVICE, "Diarium", page.icons()))
                 h1 { (heading) }
                 p class="auth__lead" { (lead) }
             }

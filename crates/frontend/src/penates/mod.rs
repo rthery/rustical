@@ -224,7 +224,7 @@ impl Shell {
         let main = html! {
             div class="auth" {
                 div class="auth__head" {
-                    (glyph("diarium", "Diarium"))
+                    (glyph("diarium", "Diarium", page.icons()))
                     h1 { (heading) }
                     p class="auth__lead" { (lead) }
                 }
