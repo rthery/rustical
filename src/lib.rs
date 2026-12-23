@@ -228,7 +228,8 @@ pub async fn cmd_serve(
                 if penates_mode {
                     // Core's connection caps and header timeout.
                     let app = axum::Router::new().fallback_service(app);
-                    penates_core::http::serve(listener, app, shutdown_signal())
+                    let limits = penates_core::conn::Limits::default();
+                    penates_core::conn::serve(listener, app, shutdown_signal(), limits)
                         .await
                         .unwrap();
                 } else {

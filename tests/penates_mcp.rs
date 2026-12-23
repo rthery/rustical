@@ -1,10 +1,11 @@
 //! `/mcp` in Penates mode: calendars, events and contacts as the token's user.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use http::{Method, StatusCode, header};
 use penates_core::auth::{
@@ -217,7 +218,7 @@ async fn setup() -> Ctx {
         false,
         4,
     );
-    let app = penates.wrap(app, Some(mcp), None).unwrap();
+    let app = penates.wrap(app, Some(mcp), Some(PROXY)).unwrap();
     let atrium = fake_atrium(dir.path());
     let mail = Arc::new(Mutex::new(Mail::default()));
     let nuntium = fake_nuntium(dir.path(), Arc::clone(&mail));
@@ -267,6 +268,9 @@ impl Ctx {
             .unwrap();
     }
 }
+
+/// The reverse proxy, on loopback.
+const PROXY: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 async fn send(app: &axum::Router, req: Request) -> Response {
     app.clone().oneshot(req).await.unwrap()
@@ -2438,4 +2442,34 @@ async fn inviting_a_removed_guest_again_leaves_the_others_answers_and_voids_thei
     );
     let stored = ctx.stored(&uid).await.replace("\r\n ", "");
     assert!(stored.contains("X-PENATES-CANCELLED=1"), "{stored}");
+}
+
+/// Core lets 64 wrong tokens wait past an address's budget of 20, and answers 429 to more.
+#[tokio::test]
+async fn wrong_tokens_count_against_the_address_the_proxy_saw() {
+    async fn refused(app: &axum::Router, asks: Vec<(IpAddr, String)>) -> Vec<bool> {
+        let asks = asks.into_iter().map(|(peer, client)| {
+            let mut req = Request::post("/mcp")
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", client)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 4000)));
+            async { send(app, req).await.status() == StatusCode::TOO_MANY_REQUESTS }
+        });
+        futures_util::future::join_all(asks).await
+    }
+    let ctx = setup().await;
+    let burst = (0..100).map(|_| (PROXY, "192.0.2.1".to_owned()));
+    let other = (0..10).map(|_| (PROXY, "192.0.2.2".to_owned()));
+    let answers = refused(&ctx.app, burst.chain(other).collect()).await;
+    assert!(answers[..100].contains(&true));
+    assert!(!answers[100..].contains(&true));
+
+    // Anyone but the proxy does not choose their address.
+    let stranger = IpAddr::from([198, 51, 100, 1]);
+    let burst = (0..100).map(|i| (stranger, format!("203.0.113.{i}")));
+    assert!(refused(&ctx.app, burst.collect()).await.contains(&true));
 }

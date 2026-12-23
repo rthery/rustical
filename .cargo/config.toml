@@ -3,5 +3,5 @@ git-fetch-with-cli = true
 
 # Cargo runs git outside ~/Projects/personal, so the SSH key for the private repo is not used there: fetch from the local checkout instead.
 [patch."ssh://git@github.com/rthery/penates.git"]
-penates-core = { git = "file:///Users/romain/Projects/personal/penates", rev = "f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56" }
-penates-ui = { git = "file:///Users/romain/Projects/personal/penates", rev = "f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56" }
+penates-core = { git = "file:///Users/romain/Projects/personal/penates", rev = "6cbcbcbdb336a9ef91db01b487a4303f194f9d8f" }
+penates-ui = { git = "file:///Users/romain/Projects/personal/penates", rev = "6cbcbcbdb336a9ef91db01b487a4303f194f9d8f" }

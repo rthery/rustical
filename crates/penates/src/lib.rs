@@ -27,7 +27,7 @@ use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
 use penates_core::http::{
-    ClientIp, HttpConfig, client_ip, csp_with_form_targets, harden_with, is_page_load,
+    ClientIp, FromProxy, HttpConfig, client_ip, csp_with_form_targets, harden_with, is_page_load,
     normalize_origin, same_origin,
 };
 use penates_core::mcp::McpServer;
@@ -204,7 +204,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
         let http = HttpConfig {
             port: 0,
             public_origin: self.public_origin.clone(),
-            trusted_proxy,
+            ..HttpConfig::default()
         };
         let mut core = self.sessions.router();
         if let Some(mcp) = mcp {
@@ -375,6 +375,13 @@ struct Gate<AP: AuthenticationProvider> {
     trusted_proxy: Option<IpAddr>,
 }
 
+/// Whether the TCP peer is the reverse proxy.
+fn from_proxy(req: &Request, trusted_proxy: Option<IpAddr>) -> bool {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|c| Some(c.0.ip()) == trusted_proxy)
+}
+
 /// The client address. Without a TCP peer (Unix socket) only the local proxy can connect,
 /// so its `X-Forwarded-For` is trusted.
 fn request_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> IpAddr {
@@ -400,6 +407,10 @@ async fn authenticate<AP: AuthenticationProvider>(
         || path == MCP_PATH
         || path == MCP_METADATA_PATH
     {
+        // Core reads the client address on its own proxy socket only. Diarium has none yet.
+        if from_proxy(&req, gate.trusted_proxy) {
+            req.extensions_mut().insert(FromProxy);
+        }
         return next.run(req).await;
     }
     let browser = is_browser_path(path);

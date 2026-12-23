@@ -2860,7 +2860,7 @@ dependencies = [
 [[package]]
 name = "penates-core"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56#f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=6cbcbcbdb336a9ef91db01b487a4303f194f9d8f#6cbcbcbdb336a9ef91db01b487a4303f194f9d8f"
 dependencies = [
  "axum",
  "form_urlencoded",
@@ -2875,6 +2875,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
@@ -2883,7 +2884,7 @@ dependencies = [
 [[package]]
 name = "penates-ui"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56#f28f7e9dcc03a5d8fc2491133f6bed426bb8ba56"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=6cbcbcbdb336a9ef91db01b487a4303f194f9d8f#6cbcbcbdb336a9ef91db01b487a4303f194f9d8f"
 dependencies = [
  "axum",
  "maud",
