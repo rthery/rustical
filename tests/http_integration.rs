@@ -25,7 +25,7 @@ where
     let (token, port, main_process, start_notify) = rustical_process(db_path);
 
     // Wait for RustiCal server to listen
-    tokio::time::timeout(Duration::new(2, 0), start_notify.notified())
+    tokio::time::timeout(Duration::from_secs(10), start_notify.notified())
         .await
         .unwrap();
 

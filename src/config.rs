@@ -21,9 +21,16 @@ pub struct HttpConfig {
     /// Origin the browser sees, for the Atrium sign-in (`[atrium]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_origin: Option<String>,
-    /// Reverse proxy whose `X-Forwarded-For` is trusted, for the Atrium sign-in.
+    /// No longer read. Accepted because installed configs still have it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_proxy: Option<IpAddr>,
+    /// Penates mode: the reverse proxy's Unix socket, the only place its
+    /// `X-Forwarded-For` is read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// Uid the reverse proxy runs as, required with `socket`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_uid: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +193,8 @@ impl Default for HttpConfig {
             payload_limit_mb: 4,
             public_origin: None,
             trusted_proxy: None,
+            socket: None,
+            proxy_uid: None,
         }
     }
 }

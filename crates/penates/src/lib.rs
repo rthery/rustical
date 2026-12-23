@@ -10,12 +10,11 @@ mod pages;
 
 use std::cell::Cell;
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,7 +26,7 @@ use http::{HeaderValue, Method, StatusCode};
 use penates_core::auth::{Sessions, User, local_path, redirect};
 use penates_core::db::Db;
 use penates_core::http::{
-    ClientIp, FromProxy, HttpConfig, client_ip, csp_with_form_targets, harden_with, is_page_load,
+    ClientIp, HttpConfig, client_ip, csp_with_form_targets, harden_with, is_page_load,
     normalize_origin, same_origin,
 };
 use penates_core::mcp::McpServer;
@@ -195,12 +194,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
 
     /// `/auth/*` and `mcp` (with core's hardening) in front of `app`, whose frontend and
     /// DAV routes see the Atrium user as their `Principal`. `mcp` does its own bearer auth.
-    pub fn wrap(
-        self: &Arc<Self>,
-        app: Router,
-        mcp: Option<McpServer>,
-        trusted_proxy: Option<IpAddr>,
-    ) -> std::io::Result<Router> {
+    pub fn wrap(self: &Arc<Self>, app: Router, mcp: Option<McpServer>) -> std::io::Result<Router> {
         let http = HttpConfig {
             port: 0,
             public_origin: self.public_origin.clone(),
@@ -218,10 +212,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             .merge(auth)
             .fallback_service(app)
             .layer(middleware::from_fn_with_state(
-                Arc::new(Gate {
-                    penates: Arc::clone(self),
-                    trusted_proxy,
-                }),
+                Arc::clone(self),
                 authenticate::<AP>,
             ))
             .layer(middleware::map_response_with_state(
@@ -370,47 +361,18 @@ fn is_browser_path(path: &str) -> bool {
         || path.starts_with("/index.php/login/v2/flow/")
 }
 
-struct Gate<AP: AuthenticationProvider> {
-    penates: Arc<Penates<AP>>,
-    trusted_proxy: Option<IpAddr>,
-}
-
-/// Whether the TCP peer is the reverse proxy.
-fn from_proxy(req: &Request, trusted_proxy: Option<IpAddr>) -> bool {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|c| Some(c.0.ip()) == trusted_proxy)
-}
-
-/// The client address. Without a TCP peer (Unix socket) only the local proxy can connect,
-/// so its `X-Forwarded-For` is trusted.
-fn request_ip(req: &Request, trusted_proxy: Option<IpAddr>) -> IpAddr {
-    let local = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map_or_else(
-            || client_ip(local, req.headers(), Some(local)),
-            |c| client_ip(c.0.ip(), req.headers(), trusted_proxy),
-        )
-}
-
 #[allow(clippy::too_many_lines)]
 async fn authenticate<AP: AuthenticationProvider>(
-    State(gate): State<Arc<Gate<AP>>>,
+    State(p): State<Arc<Penates<AP>>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let p = &gate.penates;
     let path = req.uri().path();
     if path.starts_with("/auth/")
         || path == "/healthz"
         || path == MCP_PATH
         || path == MCP_METADATA_PATH
     {
-        // Core reads the client address on its own proxy socket only. Diarium has none yet.
-        if from_proxy(&req, gate.trusted_proxy) {
-            req.extensions_mut().insert(FromProxy);
-        }
         return next.run(req).await;
     }
     let browser = is_browser_path(path);
@@ -460,7 +422,7 @@ async fn authenticate<AP: AuthenticationProvider>(
         match p.sessions.renewal_due(req.headers()).await {
             Ok(false) => {}
             Ok(true) => {
-                let ip = ClientIp(request_ip(&req, gate.trusted_proxy));
+                let ip = ClientIp(client_ip(req.extensions(), req.headers()));
                 let next = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
                 return p
                     .sessions
@@ -478,7 +440,7 @@ async fn authenticate<AP: AuthenticationProvider>(
     let ip = req
         .headers()
         .contains_key(AUTHORIZATION)
-        .then(|| request_ip(&req, gate.trusted_proxy));
+        .then(|| client_ip(req.extensions(), req.headers()));
     if ip.is_some_and(|ip| p.limiter.blocked(ip)) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many failed sign-ins").into_response();
     }

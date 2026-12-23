@@ -3,33 +3,17 @@ use rustical::{
     config::{Config, DataStoreConfig, HttpConfig, SqliteDataStoreConfig},
 };
 use std::{
-    collections::HashSet,
-    net::{Ipv4Addr, SocketAddrV4, TcpListener},
-    sync::{Arc, Mutex, OnceLock},
+    net::TcpListener,
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-// When running multiple integration tests we need to make sure that they don't get the same port
-static BOUND_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
-
+// The OS picks, since nextest runs each test in its own process.
 pub fn find_free_port() -> Option<u16> {
-    let bound_ports = BOUND_PORTS.get_or_init(Mutex::default);
-    let mut bound_ports_write = bound_ports.lock().unwrap();
-    let mut port = 15000;
-    // Frees the socket on drop such that this function returns a free port
-    while TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).is_err()
-        || bound_ports_write.contains(&port)
-    {
-        port += 1;
-
-        if port >= 16000 {
-            return None;
-        }
-    }
-    bound_ports_write.insert(port);
-    Some(port)
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    Some(listener.local_addr().ok()?.port())
 }
 
 pub fn rustical_process(

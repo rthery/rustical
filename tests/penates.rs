@@ -148,7 +148,7 @@ async fn setup() -> Ctx {
         false,
         4,
     );
-    let app = penates.wrap(app, Some(mcp), None).unwrap();
+    let app = penates.wrap(app, Some(mcp)).unwrap();
     Ctx {
         app,
         penates,
@@ -1022,5 +1022,101 @@ async fn penates_mode_serves_with_core_connection_limits() {
         .unwrap()
         .unwrap();
     assert!(answer.starts_with(b"HTTP/1.1 "));
+    server.abort();
+}
+
+/// The status of one wrong sign-in naming `forwarded` as the client.
+async fn wrong_sign_in<S>(mut stream: S, forwarded: &str) -> u16
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = format!(
+        "PROPFIND /caldav/principal/romain HTTP/1.1\r\nHost: 127.0.0.1:7105\r\nDepth: 0\r\n\
+         Authorization: Basic cm9tYWluOndyb25n\r\nX-Forwarded-For: {forwarded}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).await.unwrap();
+    std::str::from_utf8(&status[9..]).unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_proxy_socket_names_the_client() {
+    use std::time::Duration;
+    use tokio::net::{TcpStream, UnixStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("http.sock");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = Config {
+        data_store: DataStoreConfig::Sqlite(SqliteDataStoreConfig {
+            db_url: dir.path().join("rustical.sqlite3").display().to_string(),
+            run_repairs: true,
+            skip_broken: false,
+        }),
+        http: HttpConfig {
+            bind: Some(format!("127.0.0.1:{port}")),
+            public_origin: Some(ORIGIN.into()),
+            socket: Some(socket.clone()),
+            proxy_uid: Some(penates_core::effective_uid()),
+            ..HttpConfig::default()
+        },
+        frontend: FrontendConfig::default(),
+        oidc: None,
+        tracing: TracingConfig::default(),
+        dav_push: DavPushConfig::default(),
+        nextcloud_login: NextcloudLoginConfig::default(),
+        caldav: CalDavConfig::default(),
+        maintenance: MaintenanceConfig::default(),
+        atrium: Some(AtriumConfig {
+            url: "https://atrium.example".into(),
+            client_id: "diarium".into(),
+            redirect_uri: "https://diarium.example/auth/callback".into(),
+            app_redirect_uri: None,
+            socket_dir: dir.path().to_path_buf(),
+            uid: penates_core::effective_uid(),
+        }),
+        storage: Some(StorageConfig {
+            hot: dir.path().to_path_buf(),
+        }),
+        nuntium: None,
+    };
+    let args = Args {
+        config_file: String::new(),
+        no_migrations: false,
+        command: Command::Serve,
+    };
+    let server = tokio::spawn(cmd_serve(args, config, None, false));
+    let tcp = || TcpStream::connect(("127.0.0.1", port));
+    for _ in 0..100 {
+        if socket.exists() && tcp().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Over TCP every made-up address counts as 127.0.0.1.
+    for i in 0..penates_core::tokens::MAX_FAILURES {
+        let status = wrong_sign_in(tcp().await.unwrap(), &format!("192.0.2.{i}")).await;
+        assert_eq!(status, 401);
+    }
+    let status = wrong_sign_in(tcp().await.unwrap(), "198.51.100.1").await;
+    assert_eq!(status, 429);
+
+    let proxy = || UnixStream::connect(&socket);
+    assert_eq!(
+        wrong_sign_in(proxy().await.unwrap(), "198.51.100.1").await,
+        401
+    );
+    assert_eq!(
+        wrong_sign_in(proxy().await.unwrap(), "127.0.0.1").await,
+        429
+    );
     server.abort();
 }

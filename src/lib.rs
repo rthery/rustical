@@ -197,7 +197,6 @@ pub async fn cmd_serve(
         Some((penates, _)) => penates.wrap(
             app_with!(penates.auth_provider()),
             Some(penates.mcp_server(addr_store.clone(), cal_store.clone())?),
-            config.http.trusted_proxy,
         )?,
         None => app_with!(principal_store.clone()),
     };
@@ -213,7 +212,18 @@ pub async fn cmd_serve(
     }
 
     let bind_config = config.http.bind_config()?;
-    let penates_mode = penates.is_some();
+    if let Some(http) = penates_http(&config.http, &bind_config, penates.is_some())? {
+        // Core's listeners: the loopback port, and the proxy's socket with its uid check.
+        let listeners = penates_core::http::bind(&http).await?;
+        info!(port = http.port, socket = ?http.socket, "RustiCal serving");
+        if let Some(start_notifier) = start_notifier {
+            start_notifier.notify_waiters();
+        }
+        let app = axum::Router::new().fallback_service(app);
+        penates_core::http::serve(listeners, app, shutdown_signal()).await?;
+        stop_penates(penates);
+        return Ok(());
+    }
     let serve_task = match bind_config {
         HttpBindConfig::Tcp(address) => {
             let listener = provided_listeners
@@ -225,22 +235,13 @@ pub async fn cmd_serve(
                 if let Some(start_notifier) = start_notifier {
                     start_notifier.notify_waiters();
                 }
-                if penates_mode {
-                    // Core's connection caps and header timeout.
-                    let app = axum::Router::new().fallback_service(app);
-                    let limits = penates_core::conn::Limits::default();
-                    penates_core::conn::serve(listener, app, shutdown_signal(), limits)
-                        .await
-                        .unwrap();
-                } else {
-                    let app = ServiceExt::<Request>::into_make_service_with_connect_info::<
-                        std::net::SocketAddr,
-                    >(app);
-                    axum::serve(listener, app)
-                        .with_graceful_shutdown(shutdown_signal())
-                        .await
-                        .unwrap();
-                }
+                let app = ServiceExt::<Request>::into_make_service_with_connect_info::<
+                    std::net::SocketAddr,
+                >(app);
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await
+                    .unwrap();
             })
         }
 
@@ -278,12 +279,47 @@ pub async fn cmd_serve(
     };
 
     serve_task.await?;
+    stop_penates(penates);
+
+    Ok(())
+}
+
+fn stop_penates<AP: AuthenticationProvider>(penates: Option<PenatesHandle<AP>>) {
     if let Some((penates, push)) = penates {
         push.abort();
         let _ = fs::remove_file(penates.sessions().push_socket_path());
     }
+}
 
-    Ok(())
+/// Penates mode listens through `penates_core`, on a loopback port and the proxy's socket.
+/// `None` outside it.
+fn penates_http(
+    http: &config::HttpConfig,
+    bind: &HttpBindConfig,
+    penates: bool,
+) -> Result<Option<penates_core::http::HttpConfig>> {
+    if !penates {
+        if http.socket.is_some() || http.proxy_uid.is_some() {
+            return Err(anyhow!("http.socket and http.proxy_uid need [atrium]"));
+        }
+        return Ok(None);
+    }
+    let address = match bind {
+        HttpBindConfig::Tcp(address) => address.parse::<std::net::SocketAddr>().ok(),
+        HttpBindConfig::Unix(_) => None,
+    };
+    let address = address
+        .filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST)
+        .ok_or_else(|| {
+            anyhow!("with [atrium], http.bind is 127.0.0.1:<port> and the proxy uses http.socket")
+        })?;
+    Ok(Some(penates_core::http::HttpConfig {
+        port: address.port(),
+        public_origin: http.public_origin.clone().unwrap_or_default(),
+        socket: http.socket.clone(),
+        proxy_uid: http.proxy_uid,
+        ..penates_core::http::HttpConfig::default()
+    }))
 }
 
 type PenatesHandle<AP> = (
