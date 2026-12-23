@@ -1,5 +1,5 @@
 use core::num::NonZeroU32;
-use std::{net::IpAddr, path::PathBuf, str::FromStr};
+use std::{path::PathBuf, str::FromStr};
 
 use anyhow::anyhow;
 use reqwest::Url;
@@ -21,9 +21,6 @@ pub struct HttpConfig {
     /// Origin the browser sees, for the Atrium sign-in (`[atrium]`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_origin: Option<String>,
-    /// No longer read. Accepted because installed configs still have it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trusted_proxy: Option<IpAddr>,
     /// Penates mode: the reverse proxy's Unix socket, the only place its
     /// `X-Forwarded-For` is read.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,7 +189,6 @@ impl Default for HttpConfig {
             session_cookie_samesite_strict: false,
             payload_limit_mb: 4,
             public_origin: None,
-            trusted_proxy: None,
             socket: None,
             proxy_uid: None,
         }
