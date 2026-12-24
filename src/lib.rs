@@ -352,7 +352,7 @@ async fn start_penates<AP: AuthenticationProvider>(
     let db = rustical_penates::open_db(&path)?;
     let penates = Arc::new(
         rustical_penates::Penates::new(db, atrium, principal_store, public_origin)?
-            .with_nuntium(config.nuntium)
+            .with_nuntium(config.nuntium.clone())
             .with_timezone(rustical_penates::host_timezone()),
     );
     let push = penates.sessions().start().await?;

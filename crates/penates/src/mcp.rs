@@ -38,6 +38,10 @@ const MAX_ID: usize = 256;
 const MAX_IDS: usize = 50;
 const MAX_TITLE: usize = 500;
 const ATTRIBUTED: &str = "Invitation from ";
+/// Of the location of an event from outside, in a list.
+const MAX_PLACE: usize = 100;
+const UNCHECKED: &str =
+    "could not be checked just now: it may be the user, someone of the household or someone else";
 const MAX_TEXT: usize = 8000;
 const MAX_QUERY: usize = 200;
 const MAX_WORDS: usize = 10;
@@ -1879,7 +1883,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             found.push(listed(cal, master, occ, s, recurring));
         })
         .await?;
-        Ok(self.events_output(caller, &cals, found, limit(a.limit)).await)
+        Ok(self
+            .events_output(caller, &cals, found, limit(a.limit))
+            .await)
     }
 
     /// `items` sorted by start, at most `limit` of them, with the `organizer` of those that
@@ -1902,9 +1908,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let events: Vec<Value> = items
             .into_iter()
             .map(|mut i| {
-                if let Some(who) = i.organizers.into_iter().find(|o| !household.contains(o)) {
-                    if let Some(title) = i.json["title"].as_str() {
+                if let Some(who) = i
+                    .organizers
+                    .into_iter()
+                    .find(|o| !household.found.contains(o))
+                {
+                    if !household.complete {
+                        i.json["organizer_check"] = UNCHECKED.into();
+                    } else if let Some(title) = i.json["title"].as_str() {
                         i.json["title"] = Value::String(attributed(&who, title));
+                    }
+                    if let Some(place) = i.json["location"].as_str() {
+                        let place: String =
+                            quotable(place).trim().chars().take(MAX_PLACE).collect();
+                        i.json["location"] = Value::String(place);
                     }
                     i.json["organizer"] = Value::String(invitations::shown(&who).into());
                 }
@@ -1985,7 +2002,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 }
             }
         }
-        Ok(self.events_output(caller, &cals, found, limit(a.limit)).await)
+        Ok(self
+            .events_output(caller, &cals, found, limit(a.limit))
+            .await)
     }
 
     async fn free_busy(

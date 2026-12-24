@@ -30,6 +30,8 @@ const MAX_DAYS: i64 = 180;
 const MAX_LINES: usize = 5000;
 pub(super) const MAX_EVENTS: usize = 50;
 /// Longest wait for the members' addresses when events are listed.
+/// Nuntium's answer for a user without one.
+const NO_MAILBOX: &str = "no mail account is connected";
 const HOUSEHOLD_TIMEOUT: Duration = Duration::from_secs(2);
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
@@ -577,6 +579,29 @@ pub(super) fn shown(who: &str) -> &str {
     }
 }
 
+/// The members of the household among some organizers.
+pub(super) struct Household {
+    pub(super) found: HashSet<String>,
+    /// Every mailbox was read: who is not in `found` is from outside.
+    pub(super) complete: bool,
+}
+
+/// What clients name their own events with: the principal's address on this server, a path or
+/// a whole URL. `who` is lowercase.
+fn principal_name<'a>(who: &'a str, origin: &str) -> Option<&'a str> {
+    let path = match who.strip_prefix('/') {
+        Some(path) => path,
+        None => who
+            .strip_prefix(origin.to_ascii_lowercase().as_str())?
+            .strip_prefix('/')?,
+    };
+    let name = path
+        .strip_prefix("caldav/principal/")
+        .or_else(|| path.strip_prefix("caldav-compat/principal/"))?;
+    let name = name.strip_suffix('/').unwrap_or(name);
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
 fn plain_address(value: &str) -> Option<String> {
     let value = value.trim();
     let (local, domain) = value.split_once('@')?;
@@ -1006,38 +1031,71 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         plain_address(&address).ok_or_else(|| invalid("the mail address cannot be used"))
     }
 
-    /// The addresses among `named` that are the mailbox of a member of the household. One that
-    /// cannot be checked in time is left out: its events then count as someone else's.
-    pub(super) async fn household_among(
-        &self,
-        caller: i64,
-        named: &HashSet<&str>,
-    ) -> HashSet<String> {
-        let mut found = HashSet::new();
-        if named.is_empty() {
-            return found;
+    /// The organizers among `named` that are members of the household: by their mailbox, by
+    /// another address of the config, or by their address on this server.
+    pub(super) async fn household_among(&self, caller: i64, named: &HashSet<&str>) -> Household {
+        let mut found: HashSet<String> = named
+            .iter()
+            .filter(|who| self.penates.household_addresses.iter().any(|a| a == *who))
+            .map(|who| (*who).to_owned())
+            .collect();
+        if found.len() == named.len() {
+            return Household {
+                found,
+                complete: true,
+            };
         }
         let ask = async {
+            let mut complete = true;
             let mut users = self.penates.users().await.unwrap_or_else(|e| {
                 tracing::error!(error = %e, "cannot read the household's members");
+                complete = false;
                 Vec::new()
             });
-            users.retain(|id| *id != caller);
-            for user in std::iter::once(caller).chain(users) {
-                if let Ok(address) = self.own_address(user).await
-                    && named.contains(address.as_str())
+            let origin = self.penates.public_origin.as_str();
+            found.extend(
+                named
+                    .iter()
+                    .filter(|who| {
+                        principal_name(who, origin).is_some_and(|name| {
+                            users.iter().any(|(_, n)| n.eq_ignore_ascii_case(name))
+                        })
+                    })
+                    .map(|who| (*who).to_owned()),
+            );
+            users.sort_by_key(|(id, _)| *id != caller);
+            for (user, _) in users {
+                if found.len() == named.len() {
+                    break;
+                }
+                match self
+                    .nuntium::<_, String>(user, "itip_address", &json!({}))
+                    .await
                 {
-                    found.insert(address);
-                    if found.len() == named.len() {
-                        break;
+                    Ok(address) => {
+                        if let Some(address) = plain_address(&address)
+                            && named.contains(address.as_str())
+                        {
+                            found.insert(address);
+                        }
+                    }
+                    Err(penates_core::Error::Peer(m)) if m == NO_MAILBOX || m == "unknown_user" => {
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, user, "a member's address cannot be read");
+                        complete = false;
                     }
                 }
             }
+            complete || found.len() == named.len()
         };
-        if tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask).await.is_err() {
-            tracing::warn!("the household's addresses took too long");
-        }
-        found
+        let complete = tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("the household's addresses took too long");
+                false
+            });
+        Household { found, complete }
     }
 
     async fn send_itip(&self, user: i64, message: &Send<'_>) -> Result<Sent, ToolError> {

@@ -78,11 +78,14 @@ pub struct StorageConfig {
 
 /// `[nuntium]`: the mail service, which sends and receives invitations. Without it the
 /// invitation tools are off.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NuntiumConfig {
     /// The uid it runs as; its socket is in `atrium.socket_dir`.
     pub uid: u32,
+    /// Other addresses the household organizes events under, besides its mailboxes.
+    #[serde(default)]
+    pub household_addresses: Vec<String>,
 }
 
 /// The time zone this machine is set to: the household's.
@@ -147,6 +150,8 @@ pub struct Penates<AP: AuthenticationProvider> {
     socket_dir: PathBuf,
     nuntium_uid: Option<u32>,
     timezone: Option<chrono_tz::Tz>,
+    /// Lowercase.
+    household_addresses: Vec<String>,
 }
 
 impl<AP: AuthenticationProvider> std::fmt::Debug for Penates<AP> {
@@ -177,6 +182,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             socket_dir: atrium.socket_dir,
             nuntium_uid: None,
             timezone: None,
+            household_addresses: Vec::new(),
             sessions,
             db,
             auth_provider,
@@ -191,7 +197,14 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     /// Turns the invitation tools on.
     #[must_use]
     pub fn with_nuntium(mut self, nuntium: Option<NuntiumConfig>) -> Self {
-        self.nuntium_uid = nuntium.map(|n| n.uid);
+        if let Some(nuntium) = nuntium {
+            self.nuntium_uid = Some(nuntium.uid);
+            self.household_addresses = nuntium
+                .household_addresses
+                .iter()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .collect();
+        }
         self
     }
 
@@ -278,12 +291,12 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     }
 
     /// The members who have used Diarium.
-    async fn users(&self) -> penates_core::Result<Vec<i64>> {
+    async fn users(&self) -> penates_core::Result<Vec<(i64, String)>> {
         self.db
-            .read(|c| -> penates_core::Result<Vec<i64>> {
-                let mut query = c.prepare_cached("SELECT id FROM user ORDER BY id")?;
-                let ids = query.query_map((), |row| row.get(0))?;
-                Ok(ids.collect::<Result<_, _>>()?)
+            .read(|c| -> penates_core::Result<Vec<(i64, String)>> {
+                let mut query = c.prepare_cached("SELECT id, name FROM user ORDER BY id")?;
+                let users = query.query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(users.collect::<Result<_, _>>()?)
             })
             .await
     }
