@@ -85,6 +85,18 @@ pub struct NuntiumConfig {
     pub uid: u32,
 }
 
+/// The time zone this machine is set to: the household's.
+#[must_use]
+pub fn host_timezone() -> Option<chrono_tz::Tz> {
+    let zone = iana_time_zone::get_timezone()
+        .ok()
+        .and_then(|name| name.parse().ok());
+    if zone.is_none() {
+        tracing::warn!("this machine names no time zone: times need their offset");
+    }
+    zone
+}
+
 /// Filesystem path of a `data_store.sqlite.db_url`, `None` for an in-memory database.
 #[must_use]
 pub fn sqlite_path(db_url: &str) -> Option<PathBuf> {
@@ -134,6 +146,7 @@ pub struct Penates<AP: AuthenticationProvider> {
     known_users: Mutex<Vec<i64>>,
     socket_dir: PathBuf,
     nuntium_uid: Option<u32>,
+    timezone: Option<chrono_tz::Tz>,
 }
 
 impl<AP: AuthenticationProvider> std::fmt::Debug for Penates<AP> {
@@ -163,6 +176,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             atrium_url: atrium.url,
             socket_dir: atrium.socket_dir,
             nuntium_uid: None,
+            timezone: None,
             sessions,
             db,
             auth_provider,
@@ -178,6 +192,13 @@ impl<AP: AuthenticationProvider> Penates<AP> {
     #[must_use]
     pub fn with_nuntium(mut self, nuntium: Option<NuntiumConfig>) -> Self {
         self.nuntium_uid = nuntium.map(|n| n.uid);
+        self
+    }
+
+    /// The household's time zone, for calendars without their own and times that name none.
+    #[must_use]
+    pub const fn with_timezone(mut self, timezone: Option<chrono_tz::Tz>) -> Self {
+        self.timezone = timezone;
         self
     }
 

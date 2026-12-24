@@ -155,6 +155,11 @@ impl Drop for Ctx {
 }
 
 async fn setup() -> Ctx {
+    setup_in(None).await
+}
+
+/// In a household of the time zone `home`.
+async fn setup_in(home: Option<chrono_tz::Tz>) -> Ctx {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("rustical.sqlite3");
     let db_url = db_path.to_str().unwrap().to_owned();
@@ -197,7 +202,8 @@ async fn setup() -> Ctx {
             .unwrap()
             .with_nuntium(Some(NuntiumConfig {
                 uid: penates_core::effective_uid(),
-            })),
+            }))
+            .with_timezone(home),
     );
     let push = penates.sessions().start().await.unwrap();
     let mcp = penates
@@ -2472,4 +2478,85 @@ async fn wrong_tokens_count_against_the_address_the_proxy_saw() {
     // Over TCP nobody chooses their address, not even from loopback.
     let burst = (0..100).map(|i| (false, format!("203.0.113.{i}")));
     assert!(refused(&ctx.app, burst.collect()).await.contains(&true));
+}
+
+/// A day as a small model writes it, without an offset.
+const DAY: (&str, &str) = ("2026-12-24T00:00:00", "2026-12-25T00:00:00");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_without_a_calendar_is_told_so() {
+    let ctx = setup_in(Some(chrono_tz::Europe::Paris)).await;
+    let a = &ctx.app;
+    let range = json!({"start": DAY.0, "end": DAY.1});
+    let found = ok(a, "ann", "events_list", range.clone()).await;
+    assert_eq!(found["events"], json!([]));
+    assert!(found["note"].as_str().unwrap().contains("no calendar"));
+    let busy = ok(a, "ann", "free_busy", range.clone()).await;
+    assert_eq!(busy["start"], "2026-12-23T23:00:00Z");
+    assert!(busy["note"].is_string());
+    let mut search = range.clone();
+    search["query"] = json!("dentist");
+    assert!(ok(a, "ann", "events_search", search).await["note"].is_string());
+
+    ctx.calendar("ann", "home", None).await;
+    let found = ok(a, "ann", "events_list", range).await;
+    assert_eq!(found, json!({"events": [], "truncated": false}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calendar_without_a_time_zone_has_the_households() {
+    let ctx = setup_in(Some(chrono_tz::Europe::Paris)).await;
+    let a = &ctx.app;
+    ok(a, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.calendar("ann", "odd", Some("Nowhere/Else")).await;
+    ctx.calendar("ann", "away", Some("America/New_York")).await;
+    let list = ok(a, "ann", "calendars_list", json!({})).await;
+    let mut zones: Vec<_> = list["calendars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap(), c["timezone"].as_str()))
+        .collect();
+    zones.sort_unstable();
+    let paris = Some("Europe/Paris");
+    assert_eq!(
+        zones,
+        [
+            ("ann/away", Some("America/New_York")),
+            ("ann/home", paris),
+            ("ann/odd", paris)
+        ]
+    );
+    // Without an offset, then with one: both read back in the household's time.
+    let (from, to) = ("2026-12-24T09:00:00", "2026-12-24T10:00:00");
+    let uid = create(a, "ann", "ann/home", "Dentist", from, to).await;
+    let (from, to) = ("2026-12-24T22:30:00Z", "2026-12-24T22:45:00Z");
+    create(a, "ann", "ann/home", "Late", from, to).await;
+    let only = json!({"start": DAY.0, "end": DAY.1, "calendar_ids": ["ann/home"]});
+    let found = ok(a, "ann", "events_list", only).await;
+    assert_eq!(titles(&found["events"]), ["Dentist", "Late"]);
+    assert_eq!(found["events"][0]["start"], "2026-12-24T09:00:00+01:00");
+    assert_eq!(found["events"][1]["start"], "2026-12-24T23:30:00+01:00");
+    ok(
+        a,
+        "ann",
+        "event_update",
+        json!({
+            "calendar_id": "ann/home", "uid": uid, "current_title": "Dentist",
+            "edited_occurrences": 0, "start": "2026-12-24T11:00:00",
+        }),
+    )
+    .await;
+    let event = json!({"calendar_id": "ann/home", "uid": uid});
+    let event = ok(a, "ann", "event_get", event).await;
+    assert_eq!(event["start"], "2026-12-24T11:00:00+01:00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_household_without_a_time_zone_needs_offsets() {
+    let ctx = setup().await;
+    let range = json!({"start": DAY.0, "end": DAY.1});
+    let refused = call(&ctx.app, "ann", "events_list", range).await;
+    assert!(refused.unwrap_err().contains("RFC 3339"));
 }

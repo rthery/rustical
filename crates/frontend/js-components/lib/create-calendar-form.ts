@@ -58,7 +58,7 @@ export class CreateCalendarForm extends LitElement {
         ${ownerField(this.user)}
         ${textField('Description (optional)', 'description')}
         ${colorField(this.color, hex => this.color = hex)}
-        ${more(html`${holdsField(new Set(['VEVENT', 'VTODO']))}${timezoneField(this.timezones, '')}`)}`,
+        ${more(html`${holdsField(new Set(['VEVENT', 'VTODO']))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`,
     })
   }
 

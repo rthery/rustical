@@ -948,7 +948,7 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
         ${ownerField(this.user)}
         ${textField("Description (optional)", "description")}
         ${colorField(this.color, (hex) => this.color = hex)}
-        ${more(b`${holdsField(/* @__PURE__ */ new Set(["VEVENT", "VTODO"]))}${timezoneField(this.timezones, "")}`)}`
+        ${more(b`${holdsField(/* @__PURE__ */ new Set(["VEVENT", "VTODO"]))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`
 		});
 	}
 	async submit(e) {

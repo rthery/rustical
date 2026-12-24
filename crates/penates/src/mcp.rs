@@ -55,6 +55,17 @@ struct Tools<AP: AuthenticationProvider, AS> {
     addr: Arc<AS>,
 }
 
+/// Without the message: it may quote the arguments. Core logs internal errors.
+fn log_refusal(tool: &str, user: i64, error: &ToolError) {
+    let kind = match error {
+        ToolError::Invalid(_) => "invalid arguments",
+        ToolError::Forbidden => "not allowed",
+        ToolError::NotFound => "not found",
+        ToolError::Internal(_) => return,
+    };
+    tracing::warn!(tool, user, kind, "mcp tool call refused");
+}
+
 macro_rules! register {
     (open_world $server:expr, $tools:expr, $( $def:expr => $method:ident ),* $(,)?) => {
         register!(@open_world_tool $server, $tools, $( $def => $method ),*)
@@ -68,7 +79,13 @@ macro_rules! register {
             let t = Arc::clone($tools);
             let server = server.$register($def, move |caller, arguments| {
                 let t = Arc::clone(&t);
-                async move { t.$method(&caller, arguments).await }
+                async move {
+                    let result = t.$method(&caller, arguments).await;
+                    if let Err(e) = &result {
+                        log_refusal(stringify!($method), caller.user.id, e);
+                    }
+                    result
+                }
             });
         )*
         server
@@ -720,11 +737,6 @@ fn range_arg(
         return Err(invalid(format!("the range is longer than {max_days} days")));
     }
     Ok((start, end))
-}
-
-/// The time zone of a time that comes without one.
-fn first_tz(cals: &[Calendar]) -> Option<chrono_tz::Tz> {
-    cals.iter().find_map(Calendar::get_timezone)
 }
 
 fn escape(value: &str) -> String {
@@ -1551,6 +1563,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         self.cal
             .get_calendar(owner, name, false)
             .await
+            .map(|c| self.zoned(c))
             .map_err(store_err)
     }
 
@@ -1566,6 +1579,23 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         Ok(cal)
     }
 
+    /// The time zone of a time that comes without one.
+    fn first_tz(&self, cals: &[Calendar]) -> Option<chrono_tz::Tz> {
+        cals.iter()
+            .find_map(Calendar::get_timezone)
+            .or(self.penates.timezone)
+    }
+
+    /// `cal` with the household's time zone when it has none of its own.
+    fn zoned(&self, mut cal: Calendar) -> Calendar {
+        if cal.get_timezone().is_none()
+            && let Some(home) = self.penates.timezone
+        {
+            cal.timezone_id = Some(home.name().to_owned());
+        }
+        cal
+    }
+
     async fn calendars(&self, p: &Principal) -> Result<Vec<Calendar>, ToolError> {
         let mut out = Vec::new();
         for owner in p.memberships() {
@@ -1575,7 +1605,8 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     .await
                     .map_err(store_err)?
                     .into_iter()
-                    .filter(|c| c.deleted_at.is_none()),
+                    .filter(|c| c.deleted_at.is_none())
+                    .map(|c| self.zoned(c)),
             );
         }
         Ok(out)
@@ -1793,13 +1824,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let a: RangeArgs = args(arguments)?;
         let p = self.principal(caller).await?;
         let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
-        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, first_tz(&cals))?;
+        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, self.first_tz(&cals))?;
         let mut found = Vec::new();
         self.occurrences(&cals, start, end, |cal, master, occ, s, recurring| {
             found.push(listed(cal, master, occ, s, recurring));
         })
         .await?;
-        Ok(list_output("events", found, limit(a.limit)))
+        Ok(events_output(&cals, found, limit(a.limit)))
     }
 
     async fn event_get(
@@ -1836,7 +1867,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 start,
                 end,
                 MAX_SEARCH_RANGE_DAYS,
-                first_tz(&cals),
+                self.first_tz(&cals),
             )?),
             (None, None) => None,
             _ => return Err(invalid("give both start and end, or neither")),
@@ -1871,7 +1902,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 }
             }
         }
-        Ok(list_output("events", found, limit(a.limit)))
+        Ok(events_output(&cals, found, limit(a.limit)))
     }
 
     async fn free_busy(
@@ -1882,7 +1913,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let a: FreeBusyArgs = args(arguments)?;
         let p = self.principal(caller).await?;
         let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
-        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, first_tz(&cals))?;
+        let (start, end) = range_arg(&a.start, &a.end, MAX_RANGE_DAYS, self.first_tz(&cals))?;
         let mut intervals = Vec::new();
         self.occurrences(&cals, start, end, |_, _, occ, s, _| {
             if busy(occ) {
@@ -1902,11 +1933,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .iter()
             .map(|(s, e)| json!({"start": fmt_instant(*s, None), "end": fmt_instant(*e, None)}))
             .collect();
-        Ok(ToolOutput::json(json!({
+        let mut out = json!({
             "start": fmt_instant(start, None),
             "end": fmt_instant(end, None),
             "busy": busy,
-        })))
+        });
+        say_no_calendar(&cals, &mut out);
+        Ok(ToolOutput::json(out))
     }
 
     async fn contacts_search(
@@ -2378,13 +2411,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
 }
 
 /// `items` sorted by start, at most `limit` of them.
-fn list_output(key: &str, mut items: Vec<Listed>, limit: usize) -> ToolOutput {
+fn events_output(cals: &[Calendar], mut items: Vec<Listed>, limit: usize) -> ToolOutput {
     items.sort_by_key(|i| i.start);
     let truncated = items.len() > limit;
     let list: Vec<Value> = items.into_iter().take(limit).map(|i| i.json).collect();
-    let mut out = json!({ "truncated": truncated });
-    out[key] = Value::Array(list);
+    let mut out = json!({ "truncated": truncated, "events": list });
+    say_no_calendar(cals, &mut out);
     ToolOutput::json(out)
+}
+
+/// Nothing planned and no calendar to plan in are two answers.
+fn say_no_calendar(cals: &[Calendar], out: &mut Value) {
+    if cals.is_empty() {
+        out["note"] = "The user has no calendar for events yet, so nothing can be planned in it. They can create one in Diarium.".into();
+    }
 }
 
 #[cfg(test)]
