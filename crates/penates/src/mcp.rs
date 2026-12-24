@@ -156,7 +156,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             read(
                 "event_get",
                 "Get an event",
-                "One event with all its fields: description, attendees, alarms and recurrence rule.",
+                "One event with all its fields: description, attendees, alarms and recurrence rule. `Invitation from` in its title names who outside the household wrote it.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1079,6 +1079,17 @@ fn listed(
     if let Some(status) = raw_prop(occ, "STATUS") {
         json["status"] = Value::String(status);
     }
+    let (organizers, unverified) = origin(occ, master);
+    Listed {
+        start: s.start,
+        json,
+        organizers,
+        unverified,
+    }
+}
+
+/// [`Listed::organizers`] and [`Listed::unverified`] of an occurrence.
+fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) {
     let mut organizers = Vec::new();
     let mut unverified = None;
     // Anyone can name a member as the organizer of what they mail.
@@ -1094,12 +1105,32 @@ fn listed(
             organizers.push(who);
         }
     }
-    Listed {
-        start: s.start,
-        json,
-        organizers,
-        unverified,
+    (organizers, unverified)
+}
+
+/// Says in the title of `event` who outside the household it is from, and returns them.
+fn attribute(
+    event: &mut Value,
+    organizers: Vec<String>,
+    unverified: Option<String>,
+    household: &invitations::Household,
+) -> Option<String> {
+    let doubted = unverified.is_some();
+    let who = unverified.or_else(|| {
+        organizers
+            .into_iter()
+            .find(|o| !household.found.contains(o))
+    })?;
+    let mut who = invitations::shown(&who).to_owned();
+    if doubted {
+        who.push_str(" (sender not verified)");
     }
+    if !(household.complete || doubted) {
+        event["organizer_check"] = UNCHECKED.into();
+    } else if let Some(title) = event["title"].as_str() {
+        event["title"] = Value::String(attributed(&who, title));
+    }
+    Some(who)
 }
 
 /// Every field of an event's series.
@@ -1910,21 +1941,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let events: Vec<Value> = items
             .into_iter()
             .map(|mut i| {
-                let unverified = i.unverified.is_some();
-                if let Some(who) = i.unverified.or_else(|| {
-                    i.organizers
-                        .into_iter()
-                        .find(|o| !household.found.contains(o))
-                }) {
-                    let mut who = invitations::shown(&who).to_owned();
-                    if unverified {
-                        who.push_str(" (sender not verified)");
-                    }
-                    if !(household.complete || unverified) {
-                        i.json["organizer_check"] = UNCHECKED.into();
-                    } else if let Some(title) = i.json["title"].as_str() {
-                        i.json["title"] = Value::String(attributed(&who, title));
-                    }
+                if let Some(who) = attribute(&mut i.json, i.organizers, i.unverified, &household) {
                     if let Some(place) = i.json["location"].as_str() {
                         let place: String =
                             quotable(place).trim().chars().take(MAX_PLACE).collect();
@@ -1953,11 +1970,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let CalendarInnerData::Event(master, overrides) = object.get_inner().get_inner() else {
             return Err(ToolError::NotFound);
         };
-        Ok(ToolOutput::json(event_detail(
-            &cal,
-            master,
-            overrides.len(),
-        )))
+        let mut out = event_detail(&cal, master, overrides.len());
+        let (organizers, unverified) = origin(master, master);
+        let named = organizers.iter().map(String::as_str).collect();
+        let household = self.household_among(caller.user.id, &named).await;
+        attribute(&mut out, organizers, unverified, &household);
+        Ok(ToolOutput::json(out))
     }
 
     async fn events_search(

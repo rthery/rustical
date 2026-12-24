@@ -42,7 +42,7 @@ const MAX_SHOWN: usize = 80;
 /// On a stored invitation: the address that mailed it, the only one besides the
 /// organizer's that can change or cancel it (calendar services mail for their users).
 pub(super) const SENDER: &str = "X-PENATES-SENDER";
-/// On it: nothing proves that the mail came from there.
+/// On it: Nuntium said that the mail may not come from there.
 pub(super) const UNVERIFIED: &str = "X-PENATES-UNVERIFIED";
 /// On the user's own event: an address an invitation was mailed to, kept when the guest is
 /// removed so that they can be told.
@@ -146,9 +146,17 @@ struct Received {
     from: String,
     method: Method,
     ics: String,
-    /// The provider checked that the mail comes from the domain of `from`.
+    /// The provider checked that the mail comes from the domain of `from`. `None` when
+    /// Nuntium does not say.
     #[serde(default)]
-    from_verified: bool,
+    from_verified: Option<bool>,
+}
+
+impl Received {
+    /// Proven, not only unsaid: what changes something without the user asks for this.
+    fn proven(&self) -> bool {
+        self.from_verified == Some(true)
+    }
 }
 
 /// Nuntium's `list_itip` with `complete`.
@@ -777,7 +785,7 @@ struct Request {
     organizer: String,
     sender: String,
     /// [`Received::from_verified`].
-    verified: bool,
+    verified: Option<bool>,
     sequence: u32,
     stamp: String,
     /// The event as it would be stored, unanswered.
@@ -1502,7 +1510,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 };
                 // Anyone can write a guest's address as the sender: such an answer is
                 // tried on a copy, and only named.
-                let applied = if r.from_verified {
+                let applied = if r.proven() {
                     apply_reply(&mut event.calendar, answer, &who, me)
                 } else {
                     apply_reply(&mut event.calendar.clone(), answer, &who, me)
@@ -1510,7 +1518,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 if !matches!(applied, Applied::Changed | Applied::Outdated) {
                     continue;
                 }
-                let done = r.from_verified && matches!(applied, Applied::Changed);
+                let done = r.proven() && matches!(applied, Applied::Changed);
                 if done && !changed.iter().any(|u| u == reply.uid()) {
                     changed.push(reply.uid().to_owned());
                 }
@@ -1521,7 +1529,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     "attendee": who,
                     "answer": answer.one("ATTENDEE").and_then(|l| l.params.get_param("PARTSTAT")).map(str::to_ascii_lowercase),
                     "applied": done,
-                    "verified": r.from_verified,
+                    "verified": r.proven(),
                 }));
             }
         }
@@ -1970,7 +1978,7 @@ fn open_entry(
             "edited_occurrences": edited(master, overrides.len()),
             "only_dates": request.only_dates(),
             "changed_dates": changed_dates(master, overrides, known.and_then(|s| s.cal.get_timezone())),
-            "verified": received.from_verified,
+            "verified": received.proven(),
             "answerable": !foreign,
         }),
     ))
@@ -2079,9 +2087,10 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
     // An update from the organizer does not end the calendar service's.
     let kept = stored.and_then(|s| s.calendar.master()?.one(SENDER));
     let sender = kept.map_or(request.sender.as_str(), |l| l.value.as_str());
-    let unproven = !request.verified
-        || (sender != request.sender
-            && kept.is_some_and(|l| l.params.get_param(UNVERIFIED).is_some()));
+    // Only a proven mail from the same address takes the mark off.
+    let marked = kept.is_some_and(|l| l.params.get_param(UNVERIFIED).is_some());
+    let unproven = request.verified == Some(false)
+        || (marked && (sender != request.sender || request.verified.is_none()));
     let mut events: Vec<Vec<ContentLine>> = Vec::with_capacity(request.calendar.events.len());
     for e in &request.calendar.events {
         let mut lines = shared(e);
