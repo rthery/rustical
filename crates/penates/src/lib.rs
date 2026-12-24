@@ -277,6 +277,17 @@ impl<AP: AuthenticationProvider> Penates<AP> {
         Ok(principal)
     }
 
+    /// The members who have used Diarium.
+    async fn users(&self) -> penates_core::Result<Vec<i64>> {
+        self.db
+            .read(|c| -> penates_core::Result<Vec<i64>> {
+                let mut query = c.prepare_cached("SELECT id FROM user ORDER BY id")?;
+                let ids = query.query_map((), |row| row.get(0))?;
+                Ok(ids.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
     async fn record_user(&self, user: &User) -> Result<(), PrincipalError> {
         let known = |list: &Mutex<Vec<i64>>| {
             list.lock()

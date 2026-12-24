@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
+use std::time::Duration;
 
 use penates_core::peer;
 use serde::Serialize;
@@ -28,13 +29,17 @@ const MAX_DAYS: i64 = 180;
 /// Of a calendar from the mail.
 const MAX_LINES: usize = 5000;
 pub(super) const MAX_EVENTS: usize = 50;
+/// Longest wait for the members' addresses when events are listed.
+const HOUSEHOLD_TIMEOUT: Duration = Duration::from_secs(2);
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
 /// Next to it: the times that answer was for.
 const APPLIED_TIMES: &str = "X-PENATES-TIMES";
+/// Longest address shown to a model.
+const MAX_SHOWN: usize = 80;
 /// On a stored invitation: the address that mailed it, the only one besides the
 /// organizer's that can change or cancel it (calendar services mail for their users).
-const SENDER: &str = "X-PENATES-SENDER";
+pub(super) const SENDER: &str = "X-PENATES-SENDER";
 /// On the user's own event: an address an invitation was mailed to, kept when the guest is
 /// removed so that they can be told.
 pub(super) const INVITED: &str = "X-PENATES-INVITED";
@@ -563,6 +568,15 @@ pub(super) fn address(l: &ContentLine) -> Option<String> {
     plain_address(&value[7..])
 }
 
+/// An organizer as a model may read it: a plain address of a usual length, or nobody by name.
+pub(super) fn shown(who: &str) -> &str {
+    if who.len() <= MAX_SHOWN && plain_address(who).is_some() {
+        who
+    } else {
+        "someone unknown"
+    }
+}
+
 fn plain_address(value: &str) -> Option<String> {
     let value = value.trim();
     let (local, domain) = value.split_once('@')?;
@@ -990,6 +1004,40 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     pub(super) async fn own_address(&self, user: i64) -> Result<String, ToolError> {
         let address: String = self.ask(user, "itip_address", &json!({})).await?;
         plain_address(&address).ok_or_else(|| invalid("the mail address cannot be used"))
+    }
+
+    /// The addresses among `named` that are the mailbox of a member of the household. One that
+    /// cannot be checked in time is left out: its events then count as someone else's.
+    pub(super) async fn household_among(
+        &self,
+        caller: i64,
+        named: &HashSet<&str>,
+    ) -> HashSet<String> {
+        let mut found = HashSet::new();
+        if named.is_empty() {
+            return found;
+        }
+        let ask = async {
+            let mut users = self.penates.users().await.unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot read the household's members");
+                Vec::new()
+            });
+            users.retain(|id| *id != caller);
+            for user in std::iter::once(caller).chain(users) {
+                if let Ok(address) = self.own_address(user).await
+                    && named.contains(address.as_str())
+                {
+                    found.insert(address);
+                    if found.len() == named.len() {
+                        break;
+                    }
+                }
+            }
+        };
+        if tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask).await.is_err() {
+            tracing::warn!("the household's addresses took too long");
+        }
+        found
     }
 
     async fn send_itip(&self, user: i64, message: &Send<'_>) -> Result<Sent, ToolError> {
