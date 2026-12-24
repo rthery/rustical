@@ -2734,3 +2734,37 @@ async fn lists_name_the_organizer_from_outside_the_household() {
     }
     ok(a, "ann", "event_delete", delete(shown)).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_member_is_not_listed_as_one() {
+    let ctx = setup().await;
+    ctx.ann().await;
+    let a = &ctx.app;
+    ok(a, "bob", "calendars_list", json!({})).await;
+    let ics = LUNCH.replace("bob@example.net", "bob@example.org");
+    let receive = |ics: &str, verified: bool| {
+        let id = ctx.receive("bob@example.org", "REQUEST", ics);
+        ctx.mail.lock().unwrap().inbox[0]["from_verified"] = json!(verified);
+        id
+    };
+    let accept = async |id: String| {
+        let mut args = respond(&id, "accepted");
+        args["organizer"] = json!("bob@example.org");
+        args["sent_by"] = json!("bob@example.org");
+        ok(a, "ann", "invitation_respond", args).await;
+        let range = json!({"start": "2035-07-01T00:00:00Z", "end": "2035-07-02T00:00:00Z"});
+        ok(a, "ann", "events_list", range).await["events"][0].clone()
+    };
+    let forged = accept(receive(&ics, false)).await;
+    let who = "bob@example.org (sender not verified)";
+    assert_eq!(forged["organizer"], who);
+    assert_eq!(forged["title"], format!("Invitation from {who}: \"Lunch\""));
+
+    // The real one, later.
+    let update = ics
+        .replace("SEQUENCE:0", "SEQUENCE:1")
+        .replace("20260101T080000Z", "20260102T080000Z");
+    let real = accept(receive(&update, true)).await;
+    assert_eq!(real["title"], "Lunch");
+    assert!(real.get("organizer").is_none());
+}

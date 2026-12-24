@@ -1006,11 +1006,7 @@ fn check_named(
 /// The title of an event from outside, as lists give it. Beside its title, a small model
 /// overlooks who the event is from.
 fn attributed(who: &str, title: &str) -> String {
-    format!(
-        "{ATTRIBUTED}{}: \"{}\"",
-        invitations::shown(who),
-        quotable(title).trim()
-    )
+    format!("{ATTRIBUTED}{who}: \"{}\"", quotable(title).trim())
 }
 
 /// The title inside one that [`attributed`] made.
@@ -1052,6 +1048,8 @@ struct Listed {
     json: Value,
     /// Who the occurrence and its series name as organizer, then who mailed them.
     organizers: Vec<String>,
+    /// Who the mail it came with says sent it, without proof.
+    unverified: Option<String>,
 }
 
 fn listed(
@@ -1082,6 +1080,7 @@ fn listed(
         json["status"] = Value::String(status);
     }
     let mut organizers = Vec::new();
+    let mut unverified = None;
     // Anyone can name a member as the organizer of what they mail.
     for l in ["ORGANIZER", invitations::SENDER]
         .into_iter()
@@ -1089,7 +1088,9 @@ fn listed(
         .flatten()
     {
         let who = invitations::address(&l).unwrap_or_else(|| l.value.trim().to_ascii_lowercase());
-        if !who.is_empty() && !organizers.contains(&who) {
+        if l.params.get_param(invitations::UNVERIFIED).is_some() {
+            unverified = Some(who);
+        } else if !who.is_empty() && !organizers.contains(&who) {
             organizers.push(who);
         }
     }
@@ -1097,6 +1098,7 @@ fn listed(
         start: s.start,
         json,
         organizers,
+        unverified,
     }
 }
 
@@ -1908,12 +1910,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let events: Vec<Value> = items
             .into_iter()
             .map(|mut i| {
-                if let Some(who) = i
-                    .organizers
-                    .into_iter()
-                    .find(|o| !household.found.contains(o))
-                {
-                    if !household.complete {
+                let unverified = i.unverified.is_some();
+                if let Some(who) = i.unverified.or_else(|| {
+                    i.organizers
+                        .into_iter()
+                        .find(|o| !household.found.contains(o))
+                }) {
+                    let mut who = invitations::shown(&who).to_owned();
+                    if unverified {
+                        who.push_str(" (sender not verified)");
+                    }
+                    if !(household.complete || unverified) {
                         i.json["organizer_check"] = UNCHECKED.into();
                     } else if let Some(title) = i.json["title"].as_str() {
                         i.json["title"] = Value::String(attributed(&who, title));
@@ -1923,7 +1930,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                             quotable(place).trim().chars().take(MAX_PLACE).collect();
                         i.json["location"] = Value::String(place);
                     }
-                    i.json["organizer"] = Value::String(invitations::shown(&who).into());
+                    i.json["organizer"] = Value::String(who);
                 }
                 i.json
             })

@@ -29,9 +29,9 @@ const MAX_DAYS: i64 = 180;
 /// Of a calendar from the mail.
 const MAX_LINES: usize = 5000;
 pub(super) const MAX_EVENTS: usize = 50;
-/// Longest wait for the members' addresses when events are listed.
-/// Nuntium's answer for a user without one.
+/// Nuntium's answer for a user without a mailbox.
 const NO_MAILBOX: &str = "no mail account is connected";
+/// Longest wait for the members' addresses when events are listed.
 const HOUSEHOLD_TIMEOUT: Duration = Duration::from_secs(2);
 /// On the user's own copy: the DTSTAMP of the last answer applied to an attendee.
 const APPLIED: &str = "X-PENATES-REPLY";
@@ -42,6 +42,8 @@ const MAX_SHOWN: usize = 80;
 /// On a stored invitation: the address that mailed it, the only one besides the
 /// organizer's that can change or cancel it (calendar services mail for their users).
 pub(super) const SENDER: &str = "X-PENATES-SENDER";
+/// On it: nothing proves that the mail came from there.
+pub(super) const UNVERIFIED: &str = "X-PENATES-UNVERIFIED";
 /// On the user's own event: an address an invitation was mailed to, kept when the guest is
 /// removed so that they can be told.
 pub(super) const INVITED: &str = "X-PENATES-INVITED";
@@ -774,6 +776,8 @@ struct Request {
     calendar: Parsed,
     organizer: String,
     sender: String,
+    /// [`Received::from_verified`].
+    verified: bool,
     sequence: u32,
     stamp: String,
     /// The event as it would be stored, unanswered.
@@ -805,6 +809,7 @@ impl Request {
             stamp: master.value("DTSTAMP").unwrap_or_default().to_owned(),
             organizer,
             sender,
+            verified: received.from_verified,
             object,
             calendar,
         })
@@ -2072,9 +2077,11 @@ fn with_sent(lines: Vec<ContentLine>, calendar: &Parsed) -> Vec<ContentLine> {
 fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer) -> String {
     let copies: &[Event] = stored.map_or(&[], |s| &s.calendar.events);
     // An update from the organizer does not end the calendar service's.
-    let sender = stored
-        .and_then(|s| s.calendar.master()?.value(SENDER))
-        .unwrap_or(&request.sender);
+    let kept = stored.and_then(|s| s.calendar.master()?.one(SENDER));
+    let sender = kept.map_or(request.sender.as_str(), |l| l.value.as_str());
+    let unproven = !request.verified
+        || (sender != request.sender
+            && kept.is_some_and(|l| l.params.get_param(UNVERIFIED).is_some()));
     let mut events: Vec<Vec<ContentLine>> = Vec::with_capacity(request.calendar.events.len());
     for e in &request.calendar.events {
         let mut lines = shared(e);
@@ -2088,7 +2095,11 @@ fn answered(request: &Request, stored: Option<&Stored>, me: &str, answer: Answer
         if answer == Answer::Declined {
             lines.push(line("TRANSP", "TRANSPARENT".into()));
         }
-        lines.push(line(SENDER, sender.to_owned()));
+        let mut from = line(SENDER, sender.to_owned());
+        if unproven {
+            from.params.replace_param(UNVERIFIED.into(), "1".into());
+        }
+        lines.push(from);
         if let Some(copy) = copies
             .iter()
             .find(|c| c.value("RECURRENCE-ID") == e.value("RECURRENCE-ID"))
