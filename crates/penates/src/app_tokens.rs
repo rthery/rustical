@@ -200,6 +200,8 @@ impl<AP: AuthenticationProvider> AuthenticationProvider for TokenAuth<AP> {
                     scope: SCOPE,
                     created_at: penates_core::now(),
                     epoch: state.epoch,
+                    // Made in a browser for another app: it outlives the phone it was made on.
+                    device: None,
                 };
                 Ok(match session {
                     Some(s) => tokens::insert_for_session(c, &row, &s, state.revocation)?,

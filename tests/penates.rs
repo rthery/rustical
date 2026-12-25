@@ -56,9 +56,10 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
             let (mut stream, _) = listener.accept().await.unwrap();
             let current = *state.lock().unwrap();
             match read_message::<AtriumRequest>(&mut stream).await.unwrap() {
-                AtriumRequest::Exchange { .. } => {
+                AtriumRequest::Exchange { code, .. } => {
                     let grant = Grant {
                         fresh: false,
+                        device: (code == "phone").then_some(3),
                         user: romain(),
                         revocation: current.revocation,
                         mcp: None,
@@ -198,6 +199,10 @@ fn set_cookie(res: &Response, name: &str) -> String {
 
 /// Runs the Atrium redirect dance and returns the session cookie.
 async fn sign_in(app: &axum::Router) -> String {
+    sign_in_with(app, "c").await
+}
+
+async fn sign_in_with(app: &axum::Router, code: &str) -> String {
     let res = send(app, get("/auth/login?next=/frontend/user", None)).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     let authorize: reqwest::Url = location(&res).parse().unwrap();
@@ -216,7 +221,7 @@ async fn sign_in(app: &axum::Router) -> String {
     let res = send(
         app,
         get(
-            &format!("/auth/callback?code=c&state={state}"),
+            &format!("/auth/callback?code={code}&state={state}"),
             Some(&login),
         ),
     )
@@ -709,6 +714,60 @@ async fn remove_push_revokes_app_tokens() {
         .await
         .unwrap();
     assert_eq!(reason, "removed");
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_phone_is_acknowledged_and_app_passwords_stay() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let cookie = sign_in_with(&ctx.app, "phone").await;
+    send(&ctx.app, get("/frontend/user", Some(&cookie))).await;
+    let token = new_app_token(&ctx.app, &cookie, "DAVx5").await;
+
+    push(
+        &ctx,
+        &Push::DropDevice {
+            user_id: 7,
+            device: 3,
+        },
+    )
+    .await;
+    assert_eq!(dav_status(&ctx, &token).await, StatusCode::MULTI_STATUS);
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_database_keeps_its_app_passwords() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let old = ctx.dir.path().join("old.sqlite3");
+    let before = &rustical_penates::MIGRATIONS[..4];
+    penates_core::db::Db::open(&old, before)
+        .unwrap()
+        .write(|c| -> penates_core::Result<()> {
+            Ok(c.execute_batch(
+                "INSERT INTO user VALUES (7, 'romain', 'Romain T');
+                 INSERT INTO app_token
+                     (user_id, name, token_hash, scope, created_at, epoch, checked_at)
+                 VALUES (7, 'DAVx5', x'01', 'dav', 1, 0, 1);",
+            )?)
+        })
+        .await
+        .unwrap();
+    let kept = rustical_penates::open_db(&old)
+        .unwrap()
+        .read(|c| -> penates_core::Result<(String, Option<i64>)> {
+            Ok(c.query_row("SELECT name, device FROM app_token", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept, ("DAVx5".into(), None));
+    assert!(penates_core::db::Db::open(&old, before).is_err());
     atrium.abort();
     ctx.push.abort();
 }

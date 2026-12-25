@@ -68,6 +68,7 @@ pub const MIGRATIONS: &[&str] = &[
     USER_SCHEMA,
     app_tokens::APP_TOKEN_SCHEMA,
     penates_core::auth::SCHEMA_SLIDING,
+    penates_core::tokens::DEVICE_SCHEMA,
 ];
 
 #[derive(Debug, Clone, Deserialize)]
