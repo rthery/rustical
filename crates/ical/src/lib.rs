@@ -7,6 +7,9 @@ pub use timestamp::*;
 mod calendar_object;
 pub use calendar_object::*;
 
+mod origin;
+pub use origin::{FORMER_ORGANIZER, SENDER};
+
 mod address_object;
 pub use address_object::AddressObject;
 

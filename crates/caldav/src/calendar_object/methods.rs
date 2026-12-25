@@ -82,20 +82,23 @@ pub async fn put_event<C: CalendarStore>(
         if_match = None;
     }
 
-    // What the client meant to replace.
-    let mut expected = None;
-    if if_match.is_some() || if_none_match.is_some() {
-        let existing = match cal_store
-            .get_object(&principal, &calendar_id, &object_id, false)
-            .await
+    let existing = match cal_store
+        .get_object(&principal, &calendar_id, &object_id, false)
+        .await
+    {
+        Ok(existing) => Some(existing),
+        Err(rustical_store::Error::NotFound) => None,
+        // A text that cannot be read can still be replaced.
+        Err(rustical_store::Error::IcalError(_))
+            if if_match.is_none() && if_none_match.is_none() =>
         {
-            Ok(existing) => Some(existing),
-            Err(rustical_store::Error::NotFound) => None,
-            Err(err) => Err(err)?,
-        };
-
+            None
+        }
+        Err(err) => Err(err)?,
+    };
+    if if_match.is_some() || if_none_match.is_some() {
         // There's an already existing object
-        if let Some(existing) = existing {
+        if let Some(existing) = &existing {
             let etag: Option<ETag> = existing.get_etag().parse().ok();
 
             if let Some(if_match) = if_match.as_ref()
@@ -114,9 +117,6 @@ pub async fn put_event<C: CalendarStore>(
                     .is_some_and(|etag| !if_none_match.precondition_passes(etag))
             {
                 return Err(Error::DavError(rustical_dav::Error::PreconditionFailed));
-            }
-            if if_match.is_some() {
-                expected = Some(existing);
             }
         }
         // No existing object but we still expect a match
@@ -149,8 +149,14 @@ pub async fn put_event<C: CalendarStore>(
             return Err(Error::PreconditionFailed(Precondition::ValidCalendarData));
         }
     };
-    let etag = object.get_etag();
-    if let Some(old) = expected {
+    let sent = object.get_etag();
+    let replaced = match &existing {
+        Some(old) => object.keeping_origin(old),
+        None => moved_origin(cal_store.as_ref(), &user, &object_id, &object).await?,
+    };
+    let changed = replaced.is_some();
+    let object = replaced.unwrap_or(object);
+    if let Some(old) = existing {
         let old = old.get_ics();
         cal_store
             .replace_object(&principal, &calendar_id, &object_id, object, old, false)
@@ -162,9 +168,42 @@ pub async fn put_event<C: CalendarStore>(
     }
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "ETag",
-        HeaderValue::from_str(&etag).expect("Contains no invalid characters"),
-    );
+    // Without it the client reads what was stored instead of what it sent.
+    if !changed {
+        headers.insert(
+            "ETag",
+            HeaderValue::from_str(&sent).expect("Contains no invalid characters"),
+        );
+    }
     Ok((StatusCode::CREATED, headers).into_response())
+}
+
+/// A new `object` with who it was from under the same name in the trash or in another
+/// calendar `user` can open. `None` when there is nothing to add.
+async fn moved_origin<C: CalendarStore>(
+    cal_store: &C,
+    user: &Principal,
+    object_id: &str,
+    object: &CalendarObject,
+) -> Result<Option<CalendarObject>, Error> {
+    let mut kept: Option<CalendarObject> = None;
+    for owner in user.memberships() {
+        for cal in cal_store.get_calendars(owner).await? {
+            if cal.subscription_url.is_some() || cal_store.is_read_only(&cal.id) {
+                continue;
+            }
+            let old = match cal_store.get_object(owner, &cal.id, object_id, true).await {
+                Ok(old) if old.get_uid() == object.get_uid() => old,
+                Ok(_)
+                | Err(rustical_store::Error::NotFound | rustical_store::Error::IcalError(_)) => {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if let Some(new) = kept.as_ref().unwrap_or(object).keeping_origin(&old) {
+                kept = Some(new);
+            }
+        }
+    }
+    Ok(kept)
 }

@@ -41,7 +41,7 @@ const APPLIED_TIMES: &str = "X-PENATES-TIMES";
 const MAX_SHOWN: usize = 80;
 /// On a stored invitation: the address that mailed it, the only one besides the
 /// organizer's that can change or cancel it (calendar services mail for their users).
-pub(super) const SENDER: &str = "X-PENATES-SENDER";
+pub(super) const SENDER: &str = rustical_ical::SENDER;
 /// On it: Nuntium said that the mail may not come from there.
 pub(super) const UNVERIFIED: &str = "X-PENATES-UNVERIFIED";
 /// On the user's own event: an address an invitation was mailed to, kept when the guest is
@@ -591,9 +591,20 @@ pub(super) fn shown(who: &str) -> &str {
 
 /// The members of the household among some organizers.
 pub(super) struct Household {
-    pub(super) found: HashSet<String>,
-    /// Every mailbox was read: who is not in `found` is from outside.
+    /// Mail addresses.
+    found: HashSet<String>,
+    /// Organizers named by their address on this server, and whose calendars they can open.
+    members: HashMap<String, Principal>,
+    /// Every mailbox was read: who is not a member is from outside.
     pub(super) complete: bool,
+}
+
+impl Household {
+    /// Whether `who` organizes as a member in a calendar of `owner`. Any file can name a
+    /// member who never sees that calendar.
+    pub(super) fn holds(&self, who: &str, owner: &str) -> bool {
+        self.found.contains(who) || self.members.get(who).is_some_and(|m| m.is_principal(owner))
+    }
 }
 
 /// What clients name their own events with: the principal's address on this server, a path or
@@ -1052,9 +1063,18 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .filter(|who| self.penates.household_addresses.iter().any(|a| a == *who))
             .map(|who| (*who).to_owned())
             .collect();
+        let mut members = HashMap::new();
+        let origin = self.penates.public_origin.as_str();
+        let paths: Vec<(&str, &str)> = named
+            .iter()
+            .filter_map(|who| Some((*who, principal_name(who, origin)?)))
+            .collect();
+        // No mailbox tells more about a path.
+        let settled = found.len() + paths.len();
         if found.len() == named.len() {
             return Household {
                 found,
+                members,
                 complete: true,
             };
         }
@@ -1065,20 +1085,27 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 complete = false;
                 Vec::new()
             });
-            let origin = self.penates.public_origin.as_str();
-            found.extend(
-                named
-                    .iter()
-                    .filter(|who| {
-                        principal_name(who, origin).is_some_and(|name| {
-                            users.iter().any(|(_, n)| n.eq_ignore_ascii_case(name))
-                        })
-                    })
-                    .map(|who| (*who).to_owned()),
-            );
+            for (who, name) in &paths {
+                let Some((_, name)) = users.iter().find(|(_, n)| n.eq_ignore_ascii_case(name))
+                else {
+                    continue;
+                };
+                match self.penates.auth_provider.get_principal(name).await {
+                    Ok(Some(member)) => {
+                        members.insert((*who).to_owned(), member);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(error = %e, "cannot read a member's calendars");
+                        complete = false;
+                    }
+                }
+            }
+            let known = complete;
+            let mut left = named.len().saturating_sub(settled);
             users.sort_by_key(|(id, _)| *id != caller);
             for (user, _) in users {
-                if found.len() == named.len() {
+                if left == 0 {
                     break;
                 }
                 match self
@@ -1088,8 +1115,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     Ok(address) => {
                         if let Some(address) = plain_address(&address)
                             && named.contains(address.as_str())
+                            && found.insert(address)
                         {
-                            found.insert(address);
+                            left -= 1;
                         }
                     }
                     Err(penates_core::Error::Peer(m)) if m == NO_MAILBOX || m == "unknown_user" => {
@@ -1100,7 +1128,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     }
                 }
             }
-            complete || found.len() == named.len()
+            known && (complete || left == 0)
         };
         let complete = tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask)
             .await
@@ -1108,7 +1136,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 tracing::warn!("the household's addresses took too long");
                 false
             });
-        Household { found, complete }
+        Household {
+            found,
+            members,
+            complete,
+        }
     }
 
     async fn send_itip(&self, user: i64, message: &Send<'_>) -> Result<Sent, ToolError> {

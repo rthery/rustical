@@ -17,7 +17,7 @@ use chrono::{
 };
 use penates_core::auth::McpCaller;
 use penates_core::mcp::{McpServer, ToolDef, ToolError, ToolOutput, args};
-use rustical_ical::{AddressObject, CalendarObject, CalendarObjectType};
+use rustical_ical::{AddressObject, CalendarObject, CalendarObjectType, FORMER_ORGANIZER};
 use rustical_store::auth::{AuthenticationProvider, Principal};
 use rustical_store::{
     Addressbook, AddressbookStore, Calendar, CalendarQuery, CalendarReadStore, CalendarStore,
@@ -1015,18 +1015,75 @@ fn attributed_words(shown: &str) -> Option<&str> {
     words.strip_suffix('"')
 }
 
-/// One line that cannot close the quotes around it.
+/// One line that cannot close the quotes around it, nor hide or reorder text.
 fn quotable(title: &str) -> String {
-    title
-        .chars()
-        .take(MAX_TITLE)
-        .map(|c| match c {
-            '"' => '\'',
+    let mut out = String::with_capacity(title.len().min(4 * MAX_TITLE));
+    let mut last = ' ';
+    let mut chars = title.chars().take(MAX_TITLE).peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '\u{200d}' if in_emoji(last) && chars.peek().is_some_and(|n| in_emoji(*n)) => c,
+            c if is_invisible(c) => continue,
+            c if is_double_quote(c) => '\'',
             '\u{2028}' | '\u{2029}' => ' ',
             c if c.is_control() => ' ',
             c => c,
-        })
-        .collect()
+        };
+        out.push(c);
+        last = c;
+    }
+    out
+}
+
+const fn is_double_quote(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '«'
+            | '»'
+            | '\u{02ba}'
+            | '\u{02dd}'
+            | '\u{02ee}'
+            | '\u{201c}'..='\u{201f}'
+            | '\u{2033}'
+            | '\u{2036}'
+            | '\u{275d}'
+            | '\u{275e}'
+            | '\u{2760}'
+            | '\u{2e42}'
+            | '\u{3003}'
+            | '\u{301d}'..='\u{301f}'
+            | '\u{ff02}'
+            | '\u{1f676}'..='\u{1f678}'
+    )
+}
+
+/// Bidirectional controls, zero-width characters, tags and blank fillers.
+const fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// What a zero-width joiner may stand next to.
+const fn in_emoji(c: char) -> bool {
+    matches!(c, '\u{fe0f}' | '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
 }
 
 /// `given` is `current`, or its start when it is longer than the argument may be.
@@ -1046,7 +1103,9 @@ const fn is_recurring(ev: &IcalEvent, overrides: &[IcalEvent]) -> bool {
 struct Listed {
     start: DateTime<Utc>,
     json: Value,
-    /// Who the occurrence and its series name as organizer, then who mailed them.
+    /// Whose calendar it is in.
+    owner: String,
+    /// Who the occurrence and its series name as organizer, now or before, and who mailed them.
     organizers: Vec<String>,
     /// Who the mail it came with says sent it, without proof.
     unverified: Option<String>,
@@ -1083,6 +1142,7 @@ fn listed(
     Listed {
         start: s.start,
         json,
+        owner: cal.principal.clone(),
         organizers,
         unverified,
     }
@@ -1093,7 +1153,7 @@ fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) 
     let mut organizers = Vec::new();
     let mut unverified = None;
     // Anyone can name a member as the organizer of what they mail.
-    for l in ["ORGANIZER", invitations::SENDER]
+    for l in ["ORGANIZER", invitations::SENDER, FORMER_ORGANIZER]
         .into_iter()
         .flat_map(|name| [occ, master].map(|ev| ev.get_named_content_line(name)))
         .flatten()
@@ -1108,19 +1168,16 @@ fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) 
     (organizers, unverified)
 }
 
-/// Says in the title of `event` who outside the household it is from, and returns them.
+/// Says in the title of `event`, in a calendar of `owner`, who outside the household it is from, and returns them.
 fn attribute(
     event: &mut Value,
+    owner: &str,
     organizers: Vec<String>,
     unverified: Option<String>,
     household: &invitations::Household,
 ) -> Option<String> {
     let doubted = unverified.is_some();
-    let who = unverified.or_else(|| {
-        organizers
-            .into_iter()
-            .find(|o| !household.found.contains(o))
-    })?;
+    let who = unverified.or_else(|| organizers.into_iter().find(|o| !household.holds(o, owner)))?;
     let mut who = invitations::shown(&who).to_owned();
     if doubted {
         who.push_str(" (sender not verified)");
@@ -1941,7 +1998,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let events: Vec<Value> = items
             .into_iter()
             .map(|mut i| {
-                if let Some(who) = attribute(&mut i.json, i.organizers, i.unverified, &household) {
+                if let Some(who) = attribute(
+                    &mut i.json,
+                    &i.owner,
+                    i.organizers,
+                    i.unverified,
+                    &household,
+                ) {
                     if let Some(place) = i.json["location"].as_str() {
                         let place: String =
                             quotable(place).trim().chars().take(MAX_PLACE).collect();
@@ -1974,7 +2037,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let (organizers, unverified) = origin(master, master);
         let named = organizers.iter().map(String::as_str).collect();
         let household = self.household_among(caller.user.id, &named).await;
-        attribute(&mut out, organizers, unverified, &household);
+        attribute(&mut out, &cal.principal, organizers, unverified, &household);
         Ok(ToolOutput::json(out))
     }
 

@@ -1129,7 +1129,18 @@ END:VEVENT\r\nEND:VCALENDAR\r\n";
 const DINNER_START: &str = "2035-06-12T19:30:00+02:00";
 
 async fn put(app: &axum::Router, cookie: &str, uid: &str, ics: &str) {
-    let req = Request::put(format!("/caldav/principal/ann/home/{uid}.ics"))
+    put_in(app, cookie, "ann/home", uid, ics).await;
+}
+
+/// Returns the ETag of the answer.
+async fn put_in(
+    app: &axum::Router,
+    cookie: &str,
+    calendar: &str,
+    uid: &str,
+    ics: &str,
+) -> Option<String> {
+    let req = Request::put(format!("/caldav/principal/{calendar}/{uid}.ics"))
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "text/calendar")
         .header(header::ORIGIN, ORIGIN)
@@ -1137,6 +1148,8 @@ async fn put(app: &axum::Router, cookie: &str, uid: &str, ics: &str) {
         .unwrap();
     let res = send(app, req).await;
     assert!(res.status().is_success(), "{}", res.status());
+    let etag = res.headers().get(header::ETAG)?;
+    Some(etag.to_str().unwrap().to_owned())
 }
 
 impl Ctx {
@@ -2671,10 +2684,10 @@ async fn lists_name_the_organizer_from_outside_the_household() {
             ("Invitation from someone unknown: \"Ghost\"", unknown),
             ("Invitation from someone unknown: \"Host\"", unknown),
             ("Invitation from someone unknown: \"Odd\"", unknown),
+            ("Invitation from someone unknown: \"Url\"", unknown),
             ("Own", None),
             ("Path", None),
             ("Series", None),
-            ("Url", None),
             ("Work", None),
         ])
     );
@@ -2793,4 +2806,196 @@ async fn a_forged_member_is_not_listed_as_one() {
     assert_eq!(real["title"], "Lunch");
     assert!(real.get("organizer").is_none());
     assert_eq!(open(&real).await["title"], "Lunch");
+}
+
+fn organized(uid: &str, title: &str, by: &str) -> String {
+    let by = if by.is_empty() {
+        String::new()
+    } else {
+        format!("ORGANIZER:{by}\r\n")
+    };
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:made-up\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+         DTSTAMP:20260101T080000Z\r\nDTSTART:20350701T100000Z\r\nDTEND:20350701T110000Z\r\n\
+         SUMMARY:{title}\r\n{by}END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// The titles of July 2035, sorted.
+async fn july(app: &axum::Router, user: &str) -> Vec<String> {
+    let range = json!({"start": "2035-07-01T00:00:00Z", "end": "2035-07-31T00:00:00Z"});
+    let listed = ok(app, user, "events_list", range).await;
+    let mut all: Vec<String> = titles(&listed["events"])
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    all.sort();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_names_a_member_without_the_calendar_is_from_outside() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    ok(a, "bob", "calendars_list", json!({})).await;
+    ok(a, "cyd", "calendars_list", json!({})).await;
+    let cookie = ctx.ann().await;
+    ctx.calendar("cyd", "family", None).await;
+    ctx.principals.add_membership("ann", "cyd").await.unwrap();
+
+    put(
+        a,
+        &cookie,
+        "f",
+        &organized("f", "File", "/caldav/principal/bob/"),
+    )
+    .await;
+    let cyd = "/caldav/principal/cyd/";
+    put(a, &cookie, "c", &organized("c", "Cyd's", cyd)).await;
+    let ann = "/caldav/principal/ann/";
+    put(a, &cookie, "o", &organized("o", "Own", ann)).await;
+    for (uid, title, by) in [
+        ("sa", "Shared, Ann", ann),
+        ("sc", "Shared, Cyd", cyd),
+        ("sb", "Shared, Bob", "/caldav/principal/bob/"),
+    ] {
+        put_in(a, &cookie, "cyd/family", uid, &organized(uid, title, by)).await;
+    }
+    let outside = |t: &str| format!("Invitation from someone unknown: \"{t}\"");
+    assert_eq!(
+        july(a, "ann").await,
+        [
+            outside("Cyd's"),
+            outside("File"),
+            outside("Shared, Bob"),
+            "Own".into(),
+            "Shared, Ann".into(),
+            "Shared, Cyd".into(),
+        ]
+    );
+    // The member who shares the calendar sees the same.
+    assert_eq!(
+        july(a, "cyd").await,
+        [
+            outside("Shared, Bob"),
+            "Shared, Ann".into(),
+            "Shared, Cyd".into()
+        ]
+    );
+    let file = json!({"calendar_id": "ann/home", "uid": "f"});
+    assert_eq!(
+        ok(a, "ann", "event_get", file).await["title"],
+        outside("File")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_from_a_phone_does_not_make_an_event_the_members() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    let cookie = ctx.ann().await;
+    ok(a, "cyd", "calendars_list", json!({})).await;
+    ctx.calendar("cyd", "family", None).await;
+    ctx.principals.add_membership("ann", "cyd").await.unwrap();
+    let ann = "/caldav/principal/ann/";
+    let shown = ["Invitation from eve@example.net: \"Lunch\""];
+
+    let first = organized("l", "Lunch", "mailto:eve@example.net");
+    assert!(put_in(a, &cookie, "ann/home", "l", &first).await.is_some());
+    assert_eq!(july(a, "ann").await, shown);
+    for by in [ann, "", "mailto:ann@example.org"] {
+        // Stored with a line more than sent: the client has to read it again.
+        let etag = put_in(a, &cookie, "ann/home", "l", &organized("l", "Lunch", by)).await;
+        assert_eq!(etag, None);
+        assert_eq!(july(a, "ann").await, shown, "{by}");
+    }
+
+    // Deleted, then saved again.
+    let delete = async |calendar: &str| {
+        let req = Request::delete(format!("/caldav/principal/{calendar}/l.ics"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .body(Body::empty())
+            .unwrap();
+        let res = send(a, req).await;
+        assert!(res.status().is_success(), "{}", res.status());
+    };
+    delete("ann/home").await;
+    assert!(july(a, "ann").await.is_empty());
+    put(a, &cookie, "l", &organized("l", "Lunch", ann)).await;
+    assert_eq!(july(a, "ann").await, shown);
+
+    // Moved to the shared calendar.
+    put_in(a, &cookie, "cyd/family", "l", &organized("l", "Lunch", ann)).await;
+    delete("ann/home").await;
+    assert_eq!(july(a, "ann").await, shown);
+    assert_eq!(july(a, "cyd").await, shown);
+
+    // A member's own event stays theirs, however their devices name them.
+    for by in ["", ann, "mailto:ann@example.org", ann] {
+        put(a, &cookie, "own", &organized("own", "Own", by)).await;
+    }
+    assert_eq!(july(a, "ann").await, [shown[0], "Own"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_invitation_keeps_its_sender_after_an_edit() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    let cookie = ctx.ann().await;
+    let id = ctx.receive("bob@example.net", "REQUEST", LUNCH);
+    ok(a, "ann", "invitation_respond", respond(&id, "accepted")).await;
+    let shown = ["Invitation from bob@example.net: \"Lunch\""];
+    assert_eq!(july(a, "ann").await, shown);
+    let (id, _) = ctx.find("lunch-1").await.unwrap();
+    let edited = organized("lunch-1", "Lunch", "/caldav/principal/ann/");
+    put(a, &cookie, &id, &edited).await;
+    assert_eq!(july(a, "ann").await, shown);
+    let (_, ics) = ctx.find("lunch-1").await.unwrap();
+    assert!(ics.contains("X-PENATES-SENDER:bob@example.net"), "{ics}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_from_outside_hides_nothing() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    let cookie = ctx.ann().await;
+    let eve = "mailto:eve@example.net";
+    for (i, (title, want)) in [
+        ("Été à Zoë 👩\u{200d}👧 ❤\u{fe0f}\u{200d}🔥 👋🏽", None),
+        ("L'été, ‘ici’", None),
+        ("a\" b", Some("a' b")),
+        ("a“b”c„d‟e", Some("a'b'c'd'e")),
+        ("«a» ″b‶ ＂c ❝d❞ 〝e〞〟", Some("'a' 'b' 'c 'd' 'e''")),
+        (
+            "\u{202e}a\u{202c}\u{2066}b\u{2069}\u{200f}\u{061c}c",
+            Some("abc"),
+        ),
+        (
+            "a\u{200b}b\u{200c}c\u{feff}d\u{2060}e\u{ad}f",
+            Some("abcdef"),
+        ),
+        ("a\u{200d}b 👩\u{200d}", Some("ab 👩")),
+        ("a\u{e0041}\u{e0101}b\u{3164}", Some("ab")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let uid = format!("t{i}");
+        put(a, &cookie, &uid, &organized(&uid, title, eve)).await;
+        let shown = format!(
+            "Invitation from eve@example.net: \"{}\"",
+            want.unwrap_or(title)
+        );
+        assert_eq!(july(a, "ann").await, [shown.as_str()]);
+        // The listed title names the event to change, then to delete.
+        let named = |title: &str| {
+            json!({"calendar_id": "ann/home", "uid": uid, "current_title": title,
+                   "edited_occurrences": 0})
+        };
+        let mut update = named(&shown);
+        update["location"] = json!("Home");
+        ok(a, "ann", "event_update", update).await;
+        ok(a, "ann", "event_delete", named(&shown)).await;
+    }
 }
