@@ -2,6 +2,7 @@
 //! token's user, with `RustiCal`'s access rules (the user's own collections and those of
 //! the principals they are a member of). See Lific PEN-DOC-22.
 
+mod finder;
 mod invitations;
 
 use std::collections::HashSet;
