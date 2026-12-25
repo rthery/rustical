@@ -359,6 +359,15 @@ impl CalendarReadStore for SqliteAddressbookStore {
     }
 
     #[instrument]
+    async fn get_objects_by_uid(
+        &self,
+        _principals: &[&str],
+        _uid: &str,
+    ) -> Result<Vec<CalendarObject>, Error> {
+        // Read only.
+        Ok(Vec::new())
+    }
+
     async fn get_object(
         &self,
         principal: &str,

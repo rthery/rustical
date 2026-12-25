@@ -151,8 +151,8 @@ pub async fn put_event<C: CalendarStore>(
     };
     let sent = object.get_etag();
     let replaced = match &existing {
-        Some(old) => object.keeping_origin(old),
-        None => moved_origin(cal_store.as_ref(), &user, &object_id, &object).await?,
+        Some(old) if old.get_uid() == object.get_uid() => object.keeping_origin(old),
+        _ => moved_origin(cal_store.as_ref(), &user, &object).await?,
     };
     let changed = replaced.is_some();
     let object = replaced.unwrap_or(object);
@@ -178,31 +178,20 @@ pub async fn put_event<C: CalendarStore>(
     Ok((StatusCode::CREATED, headers).into_response())
 }
 
-/// A new `object` with who it was from under the same name in the trash or in another
-/// calendar `user` can open. `None` when there is nothing to add.
+/// `object`, new under its name, with who it was from in the trash or in another calendar
+/// `user` can write to. `None` when there is nothing to add.
 async fn moved_origin<C: CalendarStore>(
     cal_store: &C,
     user: &Principal,
-    object_id: &str,
     object: &CalendarObject,
 ) -> Result<Option<CalendarObject>, Error> {
     let mut kept: Option<CalendarObject> = None;
-    for owner in user.memberships() {
-        for cal in cal_store.get_calendars(owner).await? {
-            if cal.subscription_url.is_some() || cal_store.is_read_only(&cal.id) {
-                continue;
-            }
-            let old = match cal_store.get_object(owner, &cal.id, object_id, true).await {
-                Ok(old) if old.get_uid() == object.get_uid() => old,
-                Ok(_)
-                | Err(rustical_store::Error::NotFound | rustical_store::Error::IcalError(_)) => {
-                    continue;
-                }
-                Err(err) => return Err(err.into()),
-            };
-            if let Some(new) = kept.as_ref().unwrap_or(object).keeping_origin(&old) {
-                kept = Some(new);
-            }
+    for old in cal_store
+        .get_objects_by_uid(&user.memberships(), object.get_uid())
+        .await?
+    {
+        if let Some(new) = kept.as_ref().unwrap_or(object).keeping_origin(&old) {
+            kept = Some(new);
         }
     }
     Ok(kept)

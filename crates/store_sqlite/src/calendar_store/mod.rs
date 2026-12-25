@@ -879,6 +879,39 @@ impl CalendarReadStore for SqliteCalendarStore {
     }
 
     #[instrument]
+    async fn get_objects_by_uid(
+        &self,
+        principals: &[&str],
+        uid: &str,
+    ) -> Result<Vec<CalendarObject>, Error> {
+        // CROSS JOIN: one index lookup for each calendar, never a walk through its objects.
+        let mut query = sqlx::QueryBuilder::<Sqlite>::new(
+            "SELECT o.id, o.uid, o.ics FROM calendars c CROSS JOIN calendarobjects o ON (o.principal, o.cal_id) = (c.principal, c.id) WHERE c.subscription_url IS NULL AND o.uid = ",
+        );
+        query.push_bind(uid).push(" AND c.principal IN (");
+        let mut list = query.separated(", ");
+        for principal in principals {
+            list.push_bind(*principal);
+        }
+        query.push(")");
+        let rows: Vec<(String, String, String)> = query
+            .build_query_as()
+            .fetch_all(&self.db)
+            .await
+            .map_err(crate::Error::from)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, uid, ics)| {
+                let (id, object): (String, Result<CalendarObject, ParserError>) =
+                    CalendarObjectRow { id, ics, uid }.into();
+                object
+                    .inspect_err(|e| warn!("calendar object {id} cannot be read: {e}"))
+                    .ok()
+            })
+            .collect())
+    }
+
+    #[instrument]
     async fn sync_changes(
         &self,
         principal: &str,

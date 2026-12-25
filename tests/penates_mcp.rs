@@ -2708,6 +2708,9 @@ async fn lists_name_the_organizer_from_outside_the_household() {
     let shown_place = place(&found);
     assert!(shown_place.starts_with("Ask 'Ann' x"), "{shown_place}");
     assert_eq!(shown_place.chars().count(), 100);
+    let event = json!({"calendar_id": found["events"][0]["calendar_id"], "uid": "long"});
+    let whole = ok(a, "ann", "event_get", event).await["location"].clone();
+    assert_eq!(whole, format!("Ask 'Ann' {}", "x".repeat(300)));
 
     // A member without a mailbox is no doubt; one whose mailbox cannot be read is.
     let find = json!({"query": "password"});
@@ -2821,6 +2824,16 @@ fn organized(uid: &str, title: &str, by: &str) -> String {
     )
 }
 
+async fn delete_in(app: &axum::Router, cookie: &str, calendar: &str, name: &str) {
+    let req = Request::delete(format!("/caldav/principal/{calendar}/{name}.ics"))
+        .header(header::COOKIE, cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    let res = send(app, req).await;
+    assert!(res.status().is_success(), "{}", res.status());
+}
+
 /// The titles of July 2035, sorted.
 async fn july(app: &axum::Router, user: &str) -> Vec<String> {
     let range = json!({"start": "2035-07-01T00:00:00Z", "end": "2035-07-31T00:00:00Z"});
@@ -2887,6 +2900,20 @@ async fn a_file_that_names_a_member_without_the_calendar_is_from_outside() {
         ok(a, "ann", "event_get", file).await["title"],
         outside("File")
     );
+
+    // Out of the group, Ann is someone any file can name there.
+    ctx.principals
+        .remove_membership("ann", "cyd")
+        .await
+        .unwrap();
+    assert_eq!(
+        july(a, "cyd").await,
+        [
+            outside("Shared, Ann"),
+            outside("Shared, Bob"),
+            "Shared, Cyd".into()
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2912,24 +2939,34 @@ async fn an_edit_from_a_phone_does_not_make_an_event_the_members() {
 
     // Deleted, then saved again.
     let delete = async |calendar: &str| {
-        let req = Request::delete(format!("/caldav/principal/{calendar}/l.ics"))
-            .header(header::COOKIE, &cookie)
-            .header(header::ORIGIN, ORIGIN)
-            .body(Body::empty())
-            .unwrap();
-        let res = send(a, req).await;
-        assert!(res.status().is_success(), "{}", res.status());
+        delete_in(a, &cookie, calendar, "l").await;
     };
     delete("ann/home").await;
     assert!(july(a, "ann").await.is_empty());
     put(a, &cookie, "l", &organized("l", "Lunch", ann)).await;
     assert_eq!(july(a, "ann").await, shown);
 
-    // Moved to the shared calendar.
-    put_in(a, &cookie, "cyd/family", "l", &organized("l", "Lunch", ann)).await;
+    // Moved to the shared calendar, under a name of the client's own.
+    let moved = organized("l", "Lunch", ann);
+    let etag = put_in(a, &cookie, "cyd/family", "5f0c-random", &moved).await;
+    assert_eq!(etag, None);
     delete("ann/home").await;
     assert_eq!(july(a, "ann").await, shown);
     assert_eq!(july(a, "cyd").await, shown);
+
+    // To another of Ann's calendars, from the trash only.
+    delete_in(a, &cookie, "cyd/family", "5f0c-random").await;
+    assert!(july(a, "ann").await.is_empty());
+    ctx.calendar("ann", "sport", None).await;
+    put_in(a, &cookie, "ann/sport", "77-random", &moved).await;
+    assert_eq!(july(a, "ann").await, shown);
+
+    // Over another event.
+    ctx.calendar("ann", "trips", None).await;
+    put_in(a, &cookie, "ann/trips", "x", &organized("trip", "Trip", "")).await;
+    put_in(a, &cookie, "ann/trips", "x", &moved).await;
+    assert_eq!(july(a, "ann").await, [shown[0], shown[0]]);
+    delete_in(a, &cookie, "ann/trips", "x").await;
 
     // A member's own event stays theirs, however their devices name them.
     for by in ["", ann, "mailto:ann@example.org", ann] {
@@ -2963,7 +3000,12 @@ async fn a_title_from_outside_hides_nothing() {
     let eve = "mailto:eve@example.net";
     for (i, (title, want)) in [
         ("Été à Zoë 👩\u{200d}👧 ❤\u{fe0f}\u{200d}🔥 👋🏽", None),
-        ("L'été, ‘ici’", None),
+        ("L'été, ‘ici’ 1️⃣ ©️ ✈️", None),
+        ("a\u{2800}b\u{1d173}c\u{1d17a}d", Some("abcd")),
+        (
+            "a\u{fe0f}b\u{fe0e} 👩\u{fe0f}\u{fe0f}",
+            Some("ab 👩\u{fe0f}"),
+        ),
         ("a\" b", Some("a' b")),
         ("a“b”c„d‟e", Some("a'b'c'd'e")),
         ("«a» ″b‶ ＂c ❝d❞ 〝e〞〟", Some("'a' 'b' 'c 'd' 'e''")),

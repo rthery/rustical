@@ -57,6 +57,14 @@ pub trait CalendarReadStore: Send + Sync + 'static {
         show_deleted: bool,
     ) -> Result<CalendarObject, Error>;
 
+    /// The objects with this UID, live or in the trash, in the calendars of `principals` that
+    /// can be written to. Unreadable ones are left out.
+    async fn get_objects_by_uid(
+        &self,
+        principals: &[&str],
+        uid: &str,
+    ) -> Result<Vec<CalendarObject>, Error>;
+
     // read_only refers to objects, metadata may still be updated
     fn is_read_only(&self, cal_id: &str) -> bool;
 }

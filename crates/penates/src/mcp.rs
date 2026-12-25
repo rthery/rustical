@@ -1022,7 +1022,15 @@ fn quotable(title: &str) -> String {
     let mut chars = title.chars().take(MAX_TITLE).peekable();
     while let Some(c) = chars.next() {
         let c = match c {
-            '\u{200d}' if in_emoji(last) && chars.peek().is_some_and(|n| in_emoji(*n)) => c,
+            '\u{200d}'
+                if (is_emoji(last) || last == '\u{fe0f}')
+                    && chars.peek().is_some_and(|n| is_emoji(*n)) =>
+            {
+                c
+            }
+            '\u{fe0e}' | '\u{fe0f}' if is_emoji(last) => c,
+            // A keycap.
+            '\u{fe0f}' if chars.peek() == Some(&'\u{20e3}') => c,
             c if is_invisible(c) => continue,
             c if is_double_quote(c) => '\'',
             '\u{2028}' | '\u{2029}' => ' ',
@@ -1072,18 +1080,33 @@ const fn is_invisible(c: char) -> bool {
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
             | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
-/// What a zero-width joiner may stand next to.
-const fn in_emoji(c: char) -> bool {
-    matches!(c, '\u{fe0f}' | '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
+const fn is_emoji(c: char) -> bool {
+    matches!(
+        c,
+        '©' | '®'
+            | '\u{203c}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2190}'..='\u{27ff}'
+            | '\u{2900}'..='\u{2bff}'
+            | '\u{3030}'
+            | '\u{303d}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1f000}'..='\u{1faff}'
+    )
 }
 
 /// `given` is `current`, or its start when it is longer than the argument may be.
@@ -1168,7 +1191,7 @@ fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) 
     (organizers, unverified)
 }
 
-/// Says in the title of `event`, in a calendar of `owner`, who outside the household it is from, and returns them.
+/// Says in the title of `event`, in a calendar of `owner`, who outside the household it is from, cleans its place, and returns them.
 fn attribute(
     event: &mut Value,
     owner: &str,
@@ -1186,6 +1209,9 @@ fn attribute(
         event["organizer_check"] = UNCHECKED.into();
     } else if let Some(title) = event["title"].as_str() {
         event["title"] = Value::String(attributed(&who, title));
+    }
+    if let Some(place) = event["location"].as_str() {
+        event["location"] = quotable(place).trim().into();
     }
     Some(who)
 }
@@ -2005,10 +2031,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     i.unverified,
                     &household,
                 ) {
-                    if let Some(place) = i.json["location"].as_str() {
-                        let place: String =
-                            quotable(place).trim().chars().take(MAX_PLACE).collect();
-                        i.json["location"] = Value::String(place);
+                    if let Some(place) = i.json["location"].as_str()
+                        && let Some((cut, _)) = place.char_indices().nth(MAX_PLACE)
+                    {
+                        i.json["location"] = place[..cut].into();
                     }
                     i.json["organizer"] = Value::String(who);
                 }

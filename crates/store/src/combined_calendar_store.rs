@@ -110,6 +110,15 @@ impl CalendarReadStore for CombinedCalendarStore {
             .await
     }
 
+    /// Stores with a prefix are read only.
+    async fn get_objects_by_uid(
+        &self,
+        principals: &[&str],
+        uid: &str,
+    ) -> Result<Vec<CalendarObject>, crate::Error> {
+        self.default.get_objects_by_uid(principals, uid).await
+    }
+
     async fn get_calendars(&self, principal: &str) -> Result<Vec<crate::Calendar>, crate::Error> {
         let mut calendars = self.default.get_calendars(principal).await?;
         for store in self.stores.values() {

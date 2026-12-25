@@ -2,6 +2,7 @@ use crate::CalendarObject;
 use caldata::component::GetContentLines;
 use caldata::parser::ContentLine;
 use caldata::{CalendarInnerData, IcalEvent};
+use chrono::{DateTime, Utc};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -38,11 +39,9 @@ impl CalendarObject {
     }
 }
 
-fn date(event: &IcalEvent) -> Option<String> {
-    event
-        .get_named_content_line("RECURRENCE-ID")
-        .first()
-        .map(|l| l.value.clone())
+/// As an instant: a client may write it in another time zone.
+fn date(event: &IcalEvent) -> Option<DateTime<Utc>> {
+    event.get_recurid().map(|r| r.0.utc())
 }
 
 fn organizers(event: &IcalEvent) -> Vec<Cow<'_, ContentLine>> {
@@ -89,6 +88,7 @@ fn keep(event: &mut IcalEvent, old: &IcalEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caldata::parser::ParserOptions;
     use std::fmt::Write;
 
     fn event(lines: &str) -> CalendarObject {
@@ -157,6 +157,34 @@ mod tests {
         };
         assert_eq!(organizers(master).len(), 0);
         assert_eq!(organizers(&dates[0])[0].value, "mailto:eve@example.net");
+    }
+
+    #[test]
+    fn a_changed_date_is_found_in_another_time_zone() {
+        let series = |zone: &str, utc: &str, by: &str| {
+            let one = |date: u32, more: &str| {
+                format!(
+                    "BEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260101T080000Z\r\nDTSTART{zone}:2035070{date}T{utc}\r\n{more}END:VEVENT\r\n"
+                )
+            };
+            CalendarObject::import(
+                &format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\n{}{}END:VCALENDAR\r\n",
+                    one(1, "RRULE:FREQ=DAILY;COUNT=3\r\n"),
+                    one(2, &format!("RECURRENCE-ID{zone}:20350702T{utc}\r\n{by}"))
+                ),
+                Some(ParserOptions { rfc7809: true }),
+            )
+            .unwrap()
+        };
+        let paris = series(
+            ";TZID=Europe/Paris",
+            "120000",
+            "ORGANIZER:mailto:eve@example.net\r\n",
+        );
+        let kept = series("", "100000Z", "").keeping_origin(&paris).unwrap();
+        assert_eq!(kept.get_ics().matches("eve@example.net").count(), 1);
+        assert!(series("", "110000Z", "").keeping_origin(&paris).is_none());
     }
 
     #[test]

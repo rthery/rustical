@@ -133,6 +133,14 @@ mod tests {
             panic!()
         }
 
+        async fn get_objects_by_uid(
+            &self,
+            _principals: &[&str],
+            _uid: &str,
+        ) -> Result<Vec<CalendarObject>, rustical_store::Error> {
+            panic!()
+        }
+
         async fn get_object(
             &self,
             principal: &str,
