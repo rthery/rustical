@@ -44,13 +44,13 @@ pub fn unavailable(headers: &HeaderMap) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         t(
             l,
-            "Sign-in isn't available",
-            "La connexion n'est pas disponible",
+            "You can't sign in right now",
+            "Pas de connexion possible en ce moment",
         ),
         t(
             l,
-            "Atrium, the Penates sign-in service, isn't answering. Your phone and computer keep what they have and sync again once it is back.",
-            "Atrium, le service de connexion de Penates, ne répond pas. Votre téléphone et votre ordinateur gardent ce qu'ils ont et se synchroniseront à son retour.",
+            "Try again later. Your phone and computer keep what they have.",
+            "Réessaie plus tard. Ton téléphone et ton ordinateur gardent ce qu'ils ont.",
         ),
         &html! { a class="btn btn--primary btn--block" href="" { (t(l, "Try again", "Réessayer")) } },
     )
@@ -60,10 +60,10 @@ pub fn name_taken(prefs: Prefs, name: &str, atrium_url: &str) -> Response {
     let l = prefs.lang;
     let lead = match l {
         Lang::En => format!(
-            "A group in Diarium is also called “{name}”, so your account can't be opened. Nothing was changed."
+            "A group in Diarium is also called “{name}”, so your account can't be opened. Nothing has changed."
         ),
         Lang::Fr => format!(
-            "Un groupe de Diarium s'appelle aussi « {name} », donc votre compte ne peut pas s'ouvrir. Rien n'a été modifié."
+            "Un groupe de Diarium s'appelle aussi « {name} », donc ton compte ne peut pas s'ouvrir. Rien n'a changé."
         ),
     };
     page(
@@ -72,12 +72,12 @@ pub fn name_taken(prefs: Prefs, name: &str, atrium_url: &str) -> Response {
         t(
             l,
             "Your user name is taken here",
-            "Votre nom d'utilisateur est déjà pris ici",
+            "Ton nom d'utilisateur est déjà pris ici",
         ),
         &lead,
         &html! {
-            div class="alert" { div class="alert__body" { (t(l, "Ask an admin to rename the group, then open Diarium again.", "Demandez à un administrateur de renommer le groupe, puis rouvrez Diarium.")) } }
-            a class="btn btn--secondary btn--block" href={ (atrium_url) "/account" } { (t(l, "Open your Penates account", "Ouvrir votre compte Penates")) }
+            div class="alert" { div class="alert__body" { (t(l, "Ask an admin to rename the group, then open Diarium again.", "Demande à un admin de renommer le groupe, puis rouvre Diarium.")) } }
+            a class="btn btn--secondary btn--block" href={ (atrium_url) "/account" } { (t(l, "Open your Penates account", "Ouvrir ton compte Penates")) }
         },
     )
 }

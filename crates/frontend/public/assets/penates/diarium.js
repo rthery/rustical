@@ -39,9 +39,9 @@
     try {
       const res = await fetch(url, init);
       if (res.ok || res.type === "opaqueredirect") return res;
-      toast(t("That didn't work. Reload the page and try again.", "Cela n'a pas fonctionné. Rechargez la page et réessayez."));
+      toast(t("That didn't work. Reload the page and try again.", "Ça n'a pas marché. Recharge la page et réessaie."));
     } catch {
-      toast(t("Diarium can't be reached. Check the network and try again.", "Diarium est injoignable. Vérifiez le réseau et réessayez."));
+      toast(t("No connection. Check the Wi-Fi or the VPN, then try again.", "Pas de connexion. Vérifie le Wi-Fi ou le VPN, puis réessaie."));
     }
     return null;
   }

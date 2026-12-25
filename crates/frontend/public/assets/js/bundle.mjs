@@ -682,9 +682,9 @@ function textField(label, name, value = "", help = A, placeholder = "") {
 function ownerField(user) {
 	const groups = window.rusticalUser.memberships;
 	return b`<label class="field"><span class="field__label">${t("Belongs to", "Appartient à")}</span><span class="select-wrap">
-    <select class="select" name="owner"><option value=${user}>${t("You", "Vous")}</option>
+    <select class="select" name="owner"><option value=${user}>${t("You", "Toi")}</option>
       ${groups.map((g) => b`<option value=${g}>${g}${t(", shared with the group", ", partagé avec le groupe")}</option>`)}
-    </select></span><span class="field__help">${t("This can't be changed later.", "Ce choix est définitif.")}</span></label>`;
+    </select></span><span class="field__help">${t("You can't change this later.", "Impossible à changer plus tard.")}</span></label>`;
 }
 var COLORS = [
 	[
@@ -790,7 +790,7 @@ async function reason(response) {
 	if (response.status === 413) return t(`The file is too large. Diarium takes files up to ${LIMIT_MB} MB.`, `Le fichier est trop gros. Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo.`);
 	const text = (await response.text()).trim();
 	if (text && !text.startsWith("<") && text.length < 300) return text;
-	return t(`That didn't work (error ${response.status}).`, `Cela n'a pas fonctionné (erreur ${response.status}).`);
+	return t(`That didn't work (error ${response.status}).`, `Ça n'a pas marché (erreur ${response.status}).`);
 }
 function reloadWith(toast) {
 	sessionStorage.setItem("diarium-toast", JSON.stringify({ text: toast }));
@@ -843,7 +843,7 @@ var CreateAddressbookForm = class CreateAddressbookForm extends i {
 		this.displayname = field(form, "name");
 		this.description = field(form, "description");
 		if (!this.displayname) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		let response = await fetch(`/carddav/principal/${this.principal || this.user}/${this.addr_id}`, {
@@ -909,7 +909,7 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 		e.preventDefault();
 		this.displayname = field(e.target, "name");
 		if (!this.displayname) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		const order = Math.floor(Math.random() * 5e3);
@@ -995,7 +995,7 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 			body: b`
         ${alertBox(this.error)}
         <div class="seg seg--2" role="group" aria-label="Type">${kind(false, "calendar", t("Calendar", "Agenda"))}${kind(true, "globe", t("Subscription", "Abonnement"))}</div>
-        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), "url", "", t("A link to an .ics file. Your apps download the events from it.", "Un lien vers un fichier .ics. Vos applications y prennent les événements."), "https://")}</div>
+        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), "url", "", t("A link to an .ics file.", "Un lien vers un fichier .ics."), "https://")}</div>
         ${textField(t("Name", "Nom"), "name", "", void 0, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
         ${textField(t("Description (optional)", "Description (facultative)"), "description")}
@@ -1014,11 +1014,11 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 		this.subscriptionUrl = this.isSubscription ? field(form, "url") : null;
 		this.components = new Set(new FormData(form).getAll("comp"));
 		if (!this.displayname) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		if (!this.components.size) {
-			this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.");
+			this.error = t("Choose at least one thing it can hold.", "Choisis au moins une chose qu'il peut contenir.");
 			return;
 		}
 		if (this.isSubscription && !/^https:\/\/./.test(this.subscriptionUrl)) {
@@ -1127,7 +1127,7 @@ var EditAddressbookForm = class EditAddressbookForm extends i {
 		this.displayname = field(form, "name");
 		this.description = field(form, "description");
 		if (!this.displayname) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		let response = await fetch(`/carddav/principal/${this.principal}/${this.addr_id}`, {
@@ -1212,11 +1212,11 @@ var EditCalendarForm = class EditCalendarForm extends i {
 		}
 		this.color = this.picked ?? this.color;
 		if (!this.displayname) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		if (!this.components.size) {
-			this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.");
+			this.error = t("Choose at least one thing it can hold.", "Choisis au moins une chose qu'il peut contenir.");
 			return;
 		}
 		let response = await fetch(`/caldav/principal/${this.principal}/${this.cal_id}`, {
@@ -1293,7 +1293,7 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 	async choose(e) {
 		this.error = "";
 		this.file = e.target.files?.[0] ?? null;
-		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul carnet d'adresses à la fois et importez chaque fichier.`);
+		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exporte un seul carnet d'adresses à la fois et importe chaque fichier.`);
 		this.requestUpdate();
 		await this.updateComplete;
 		const input = this.querySelector("input[name=name]");
@@ -1311,9 +1311,9 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
         ${alertBox(this.error)}
         <label class="file">${icon("file-up")}<span><strong>${t("Choose a .vcf file", "Choisir un fichier .vcf")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/vcard,.vcf" @change=${(e) => this.choose(e)}></span></label>
-        ${textField(t("Name", "Nom"), "name", "", t("Contact files don't carry a name, so choose one.", "Un fichier de contacts n'a pas de nom, choisissez-en un."))}
+        ${textField(t("Name", "Nom"), "name", "", t("The file has no name for it, so choose one.", "Le fichier n'en donne pas, choisis-en un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon("info")}<span>${t("This always makes a new address book. It never changes one you already have.", "Ceci crée toujours un nouveau carnet d'adresses, sans jamais modifier ceux que vous avez déjà.")}</span></p>`
+        <p class="note">${icon("info")}<span>${t("This makes a new address book. The ones you have don't change.", "Cela crée un nouveau carnet d'adresses. Ceux que tu as ne changent pas.")}</span></p>`
 		});
 	}
 	async submit(e) {
@@ -1322,7 +1322,7 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 		const form = e.target;
 		const name = field(form, "name");
 		if (!name) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		const url = `/carddav/principal/${field(form, "owner")}/${self.crypto.randomUUID()}`;
@@ -1381,7 +1381,7 @@ var ImportCalendarForm = class ImportCalendarForm extends i {
 		this.file = e.target.files?.[0] ?? null;
 		this.name = "";
 		if (this.file && this.file.size <= LIMIT_MB * 1e6) this.name = (await this.file.text()).match(/^X-WR-CALNAME[^:\r\n]*:(.*)$/m)?.[1].trim() ?? "";
-		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul agenda à la fois et importez chaque fichier.`);
+		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exporte un seul agenda à la fois et importe chaque fichier.`);
 		this.requestUpdate();
 		await this.updateComplete;
 		const input = this.querySelector("input[name=name]");
@@ -1401,7 +1401,7 @@ var ImportCalendarForm = class ImportCalendarForm extends i {
           <input type="file" accept="text/calendar,.ics" @change=${(e) => this.choose(e)}></span></label>
         ${textField(t("Name", "Nom"), "name", "", t("Filled in from the file when it has one.", "Repris du fichier quand il en a un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon("info")}<span>${t("This always makes a new calendar. It never changes one you already have.", "Ceci crée toujours un nouvel agenda, sans jamais modifier ceux que vous avez déjà.")}</span></p>`
+        <p class="note">${icon("info")}<span>${t("This makes a new calendar. The ones you have don't change.", "Cela crée un nouvel agenda. Ceux que tu as ne changent pas.")}</span></p>`
 		});
 	}
 	async submit(e) {
@@ -1455,7 +1455,7 @@ var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 		const form = e.target;
 		this.name = field(form, "name");
 		if (!this.name) {
-			this.error = t("Give it a name.", "Donnez-lui un nom.");
+			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
 		}
 		const res = await fetch(`/frontend/user/${this.user}/app_token`, {
@@ -1484,8 +1484,8 @@ var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 		return b`
       ${frame({
 			id: "new-token",
-			title: t("New app token", "Nouveau jeton d'application"),
-			submit: t("Create token", "Créer le jeton"),
+			title: t("New app password", "Nouveau mot de passe d'application"),
+			submit: t("Create password", "Créer le mot de passe"),
 			onSubmit: (e) => this.onSubmit(e),
 			onClose: (e) => {
 				e.target.querySelector("form")?.reset();
@@ -1494,10 +1494,10 @@ var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 			body: b`${alertBox(this.error)}${textField(t("Device or app", "Appareil ou application"), "name", "", t("So you can tell it apart later.", "Pour le reconnaître plus tard."), t("Thunderbird on the laptop", "Thunderbird sur le portable"))}`
 		})}
       <dialog class="dialog" id="token-secret" closedby="none" aria-labelledby="token-secret-title" @cancel=${(e) => e.preventDefault()}>
-        <div class="dialog__head"><h2 class="dialog__title" id="token-secret-title">${t("Copy your token now", "Copiez votre jeton maintenant")}</h2></div>
+        <div class="dialog__head"><h2 class="dialog__title" id="token-secret-title">${t("Copy your app password now", "Copie ton mot de passe d'application maintenant")}</h2></div>
         <div class="dialog__body"><div class="form">
-          <p class="muted">${t(`You won't see the token for ${this.name} again. If you lose it, revoke it and make another.`, `Vous ne reverrez plus le jeton de ${this.name}. Si vous le perdez, révoquez-le et créez-en un autre.`)}</p>
-          ${this.secret(t("App token", "Jeton d'application"), this.token)}
+          <p class="muted">${t(`You won't see it again. If you lose it, disconnect ${this.name} and make another.`, `Il ne s'affichera plus. Si tu le perds, déconnecte ${this.name} et crées-en un autre.`)}</p>
+          ${this.secret(t("App password", "Mot de passe d'application"), this.token)}
           ${this.secret(t("User name", "Nom d'utilisateur"), this.user)}
         </div></div>
         <div class="dialog__actions"><button class="btn btn--primary" type="button" @click=${() => location.reload()}>${t("I've copied it", "Je l'ai copié")}</button></div>

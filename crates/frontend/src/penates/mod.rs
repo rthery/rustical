@@ -212,7 +212,7 @@ impl Shell {
                     a href=(SOURCE_URL) { (t(l, "Source code", "Code source")) }
                     a href="/frontend/assets/licenses.html" { (t(l, "Licenses", "Licences")) }
                     @if self.account_url.is_none() {
-                        form method="post" action="/frontend/logout" { button class="link" { (t(l, "Log out", "Se déconnecter")) } }
+                        form method="post" action="/frontend/logout" { button class="link" { (t(l, "Sign out", "Se déconnecter")) } }
                     }
                 }
             }
@@ -274,7 +274,7 @@ pub async fn load_error(
         div class="alert" role="alert" {
             (icon("triangle-exclamation-point"))
             div class="alert__body" {
-                span { strong { (t(l, "Couldn't load this page.", "Impossible de charger cette page.")) } br; (t(l, "Nothing is lost, and your devices keep what they already have.", "Rien n'est perdu, et vos appareils gardent ce qu'ils ont déjà.")) }
+                span { strong { (t(l, "This page didn't load.", "Cette page ne s'est pas chargée.")) } br; (t(l, "Your devices keep what they already have.", "Tes appareils gardent ce qu'ils ont déjà.")) }
                 div { a class="btn btn--secondary" href="" { (icon("refresh-cw")) (t(l, "Try again", "Réessayer")) } }
             }
         }
@@ -413,7 +413,7 @@ pub fn owned_sections(l: Lang, groups: &str, mine: &[Markup], shared: &[Markup])
     html! {
         @if !mine.is_empty() {
             section class="section" {
-                @if !shared.is_empty() { h2 { (t(l, "Yours", "Les vôtres")) } }
+                @if !shared.is_empty() { h2 { (t(l, "Yours", "Les tiens")) } }
                 div class="list list--divided" { @for r in mine { (r) } }
             }
         }

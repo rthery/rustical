@@ -46,7 +46,7 @@ export class CreateAddressbookForm extends LitElement {
     this.displayname = field(form, 'name')
     this.description = field(form, 'description')
     if (!this.displayname) {
-      this.error = t("Give it a name.", "Donnez-lui un nom.")
+      this.error = t("Give it a name.", "Donne-lui un nom.")
       return
     }
     let response = await fetch(`/carddav/principal/${this.principal || this.user}/${this.addr_id}`, {

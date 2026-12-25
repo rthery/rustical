@@ -146,18 +146,18 @@ fn item_row(l: Lang, user: &Principal, index: usize, item: &Item) -> Markup {
                     button class="btn btn--secondary only-desk" { (icon("rotate-ccw")) (t(l, "Restore", "Restaurer")) }
                     button class="icon-btn only-phone" aria-label={ (t(l, "Restore", "Restaurer")) " " (item.name) } { (icon("rotate-ccw")) }
                 }
-                button class="icon-btn" type="button" commandfor=(dialog) command="show-modal" aria-label={ (t(l, "Delete", "Supprimer")) " " (item.name) " " (t(l, "permanently", "définitivement")) } { (icon("trash")) }
+                button class="icon-btn" type="button" commandfor=(dialog) command="show-modal" aria-label={ (t(l, "Delete", "Supprimer")) " " (item.name) " " (t(l, "for good", "définitivement")) } { (icon("trash")) }
             }
         }
         dialog class="dialog confirm" id=(dialog) aria-labelledby={ (dialog) "-title" } {
-            h2 class="dialog__title" id={ (dialog) "-title" } { (t(l, "Delete", "Supprimer")) " " (item.name) " " (t(l, "permanently?", "définitivement ?")) }
+            h2 class="dialog__title" id={ (dialog) "-title" } { (t(l, "Delete", "Supprimer")) " " (item.name) " " (t(l, "for good?", "définitivement ?")) }
             p class="muted" { @match l {
-                    Lang::En => { (item.contents) " will be deleted from Diarium" (everyone) ". This can't be undone." }
-                    Lang::Fr => { "À supprimer de Diarium" (everyone) " : " (item.contents) ". C'est irréversible." }
+                    Lang::En => { (item.contents) " will be deleted from Diarium" (everyone) ". You can't get it back." }
+                    Lang::Fr => { "À supprimer de Diarium" (everyone) " : " (item.contents) ". Impossible de revenir en arrière." }
                 } }
             div class="dialog__actions" {
                 button class="btn btn--ghost" type="button" commandfor=(dialog) command="close" { (t(l, "Cancel", "Annuler")) }
-                button class="btn btn--secondary" type="button" data-destroy=(item.dav) data-name=(item.name) { (icon("trash")) (t(l, "Delete permanently", "Supprimer définitivement")) }
+                button class="btn btn--secondary" type="button" data-destroy=(item.dav) data-name=(item.name) { (icon("trash")) (t(l, "Delete for good", "Supprimer définitivement")) }
             }
         }
     }
@@ -168,9 +168,9 @@ fn page(shell: &Shell, user: &Principal, items: &[Item]) -> Response {
     let main = html! {
         (page_head(Section::Trash.label(l), None, &html! {}))
         @if items.is_empty() {
-            (empty("trash", t(l, "The trash is empty. Calendars and address books you remove come here first.", "La corbeille est vide. Les agendas et carnets d'adresses que vous supprimez passent d'abord ici."), &html! {}))
+            (empty("trash", t(l, "The trash is empty.", "La corbeille est vide."), &html! {}))
         } @else {
-            p class="help" { (t(l, "Your devices no longer show these. They stay here until you restore them or delete them permanently.", "Vos appareils ne les affichent plus. Ils restent ici jusqu'à ce que vous les restauriez ou les supprimiez définitivement.")) }
+            p class="help" { (t(l, "They stay here until you restore them or delete them for good.", "Ils restent ici tant que tu ne les restaures pas ou ne les supprimes pas définitivement.")) }
             div class="list list--divided" { @for (i, item) in items.iter().enumerate() { (item_row(l, user, i, item)) } }
         }
     };

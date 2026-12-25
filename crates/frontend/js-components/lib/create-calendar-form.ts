@@ -53,7 +53,7 @@ export class CreateCalendarForm extends LitElement {
       body: html`
         ${alertBox(this.error)}
         <div class="seg seg--2" role="group" aria-label="Type">${kind(false, 'calendar', t("Calendar", "Agenda"))}${kind(true, 'globe', t("Subscription", "Abonnement"))}</div>
-        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), 'url', '', t("A link to an .ics file. Your apps download the events from it.", "Un lien vers un fichier .ics. Vos applications y prennent les événements."), 'https://')}</div>
+        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), 'url', '', t("A link to an .ics file.", "Un lien vers un fichier .ics."), 'https://')}</div>
         ${textField(t("Name", "Nom"), 'name', '', undefined, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
         ${textField(t("Description (optional)", "Description (facultative)"), 'description')}
@@ -73,11 +73,11 @@ export class CreateCalendarForm extends LitElement {
     this.subscriptionUrl = this.isSubscription ? field(form, 'url') : null
     this.components = new Set(new FormData(form).getAll('comp') as string[])
     if (!this.displayname) {
-      this.error = t("Give it a name.", "Donnez-lui un nom.")
+      this.error = t("Give it a name.", "Donne-lui un nom.")
       return
     }
     if (!this.components.size) {
-      this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.")
+      this.error = t("Choose at least one thing it can hold.", "Choisis au moins une chose qu'il peut contenir.")
       return
     }
     if (this.isSubscription && !/^https:\/\/./.test(this.subscriptionUrl)) {

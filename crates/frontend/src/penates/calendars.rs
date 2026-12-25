@@ -157,11 +157,11 @@ pub fn list(
     let main = html! {
         (page_head(Section::Calendars.label(l), None, &actions))
         @if empty_list {
-            (empty("calendar", t(l, "No calendars yet. Make one, or import an .ics file from your current calendar.", "Pas encore d'agenda. Créez-en un, ou importez un fichier .ics de votre agenda actuel."), &create_actions(l)))
+            (empty("calendar", t(l, "Make a calendar, or import an .ics file from the one you use now.", "Crée un agenda, ou importe un fichier .ics de celui que tu utilises."), &create_actions(l)))
         } @else {
             (owned_sections(l, &user.memberships_without_self().join(", "), &mine, &shared))
             (note("info", &html! {
-                (t(l, "Add and edit events in your phone's or computer's own app.", "Ajoutez et modifiez les événements dans l'application de votre téléphone ou de votre ordinateur.")) " "
+                (t(l, "Add events in your phone's or computer's calendar app.", "Ajoute des événements dans l'application d'agenda du téléphone ou de l'ordinateur.")) " "
                 a class="link" href={ "/frontend/user/" (user.id) } { (t(l, "Connect a device", "Connecter un appareil")) }
             }))
         }
@@ -191,7 +191,7 @@ pub fn one(shell: &Shell, user: &Principal, meta: &CollectionMetadata, cal: &Cal
     let owner = if is_own {
         (
             t(l, "Belongs to", "Appartient à"),
-            t(l, "You", "Vous").to_owned(),
+            t(l, "You", "Toi").to_owned(),
             None,
         )
     } else {
@@ -282,13 +282,13 @@ pub fn one(shell: &Shell, user: &Principal, meta: &CollectionMetadata, cal: &Cal
             section class="section" {
                 h2 { (t(l, "Subscribed address", "Adresse de l'abonnement")) }
                 (copy_field(l, url))
-                p class="help" { (t(l, "Diarium only keeps this address. Each calendar app downloads the events from it, so nobody can edit them here.", "Diarium ne garde que cette adresse. Chaque application d'agenda y prend les événements, donc personne ne peut les modifier ici.")) }
+                p class="help" { (t(l, "The events come from this address, so nobody can change them here.", "Les événements viennent de cette adresse, personne ne peut donc les modifier ici.")) }
             }
         }
         section class="section" {
             h2 { (t(l, "Address for apps", "Adresse pour les applications")) }
             (copy_field(l, &format!("{}{}", shell.origin(), dav(cal))))
-            p class="help" { (t(l, "Connected devices find this by themselves. Copy it only for an app that asks for one calendar.", "Les appareils connectés la trouvent seuls. Copiez-la seulement pour une application qui demande un seul agenda.")) }
+            p class="help" { (t(l, "Only needed if an app asks for it.", "Utile seulement si une application la demande.")) }
         }
         (technical(l, &cal.id, cal.synctoken, &cal.push_topic))
         (edit_dialog("edit", cal))

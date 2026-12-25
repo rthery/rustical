@@ -38,7 +38,7 @@ export class ImportAddressbookForm extends LitElement {
     if (this.tooLarge()) {
       this.error = t(
         `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`,
-        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul carnet d'adresses à la fois et importez chaque fichier.`,
+        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exporte un seul carnet d'adresses à la fois et importe chaque fichier.`,
       )
     }
     this.requestUpdate()
@@ -55,9 +55,9 @@ export class ImportAddressbookForm extends LitElement {
         ${alertBox(this.error)}
         <label class="file">${icon('file-up')}<span><strong>${t("Choose a .vcf file", "Choisir un fichier .vcf")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/vcard,.vcf" @change=${e => this.choose(e)}></span></label>
-        ${textField(t("Name", "Nom"), 'name', '', t("Contact files don't carry a name, so choose one.", "Un fichier de contacts n'a pas de nom, choisissez-en un."))}
+        ${textField(t("Name", "Nom"), 'name', '', t("The file has no name for it, so choose one.", "Le fichier n'en donne pas, choisis-en un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon('info')}<span>${t("This always makes a new address book. It never changes one you already have.", "Ceci crée toujours un nouveau carnet d'adresses, sans jamais modifier ceux que vous avez déjà.")}</span></p>`,
+        <p class="note">${icon('info')}<span>${t("This makes a new address book. The ones you have don't change.", "Cela crée un nouveau carnet d'adresses. Ceux que tu as ne changent pas.")}</span></p>`,
     })
   }
 
@@ -67,7 +67,7 @@ export class ImportAddressbookForm extends LitElement {
     const form = e.target as HTMLFormElement
     const name = field(form, 'name')
     if (!name) {
-      this.error = t("Give it a name.", "Donnez-lui un nom.")
+      this.error = t("Give it a name.", "Donne-lui un nom.")
       return
     }
     const url = `/carddav/principal/${field(form, 'owner')}/${self.crypto.randomUUID()}`

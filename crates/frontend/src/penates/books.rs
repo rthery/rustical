@@ -118,11 +118,11 @@ pub fn list(
     let main = html! {
         (page_head(Section::Books.label(l), None, &actions))
         @if empty_list {
-            (empty("book-user", t(l, "No address books yet. Make one, or import a .vcf file from your current contacts app.", "Pas encore de carnet d'adresses. Créez-en un, ou importez un fichier .vcf de votre application de contacts actuelle."), &create_actions(l)))
+            (empty("book-user", t(l, "Make an address book, or import a .vcf file from the app you use now.", "Crée un carnet d'adresses, ou importe un fichier .vcf de l'application que tu utilises."), &create_actions(l)))
         } @else {
             (owned_sections(l, &user.memberships_without_self().join(", "), &mine, &shared))
             (note("info", &html! {
-                (t(l, "Add and edit contacts in your phone's or computer's own app.", "Ajoutez et modifiez les contacts dans l'application de votre téléphone ou de votre ordinateur.")) " "
+                (t(l, "Add contacts in your phone's or computer's contacts app.", "Ajoute des contacts dans l'application du téléphone ou de l'ordinateur.")) " "
                 a class="link" href={ "/frontend/user/" (user.id) } { (t(l, "Connect a device", "Connecter un appareil")) }
             }))
         }
@@ -153,7 +153,7 @@ pub fn one(
     let owner = if book.principal == user.id {
         (
             t(l, "Belongs to", "Appartient à"),
-            t(l, "You", "Vous").to_owned(),
+            t(l, "You", "Toi").to_owned(),
             None,
         )
     } else {
@@ -201,13 +201,13 @@ pub fn one(
         section class="section" {
             h2 { (t(l, "Address for apps", "Adresse pour les applications")) }
             (copy_field(l, &format!("{}{}", shell.origin(), dav(book))))
-            p class="help" { (t(l, "Connected devices find this by themselves. Copy it only for an app that asks for one address book.", "Les appareils connectés la trouvent seuls. Copiez-la seulement pour une application qui demande un seul carnet d'adresses.")) }
+            p class="help" { (t(l, "Only needed if an app asks for it.", "Utile seulement si une application la demande.")) }
         }
         @if !has_birthdays && !trashed {
             section class="section" {
                 h2 { (t(l, "Birthdays", "Anniversaires")) }
                 div class="panel" {
-                    span { (t(l, "Turn the birthdays and anniversaries in this address book into a calendar that stays up to date.", "Faites des anniversaires de ce carnet d'adresses un agenda qui reste à jour.")) }
+                    span { (t(l, "A calendar with the birthdays from this address book, always up to date.", "Un agenda avec les anniversaires de ce carnet, toujours à jour.")) }
                     (dialog_button("btn btn--secondary", "birthday", "cake", t(l, "Make a birthday calendar", "Créer un agenda d'anniversaires")))
                 }
             }

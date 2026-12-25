@@ -44,9 +44,9 @@ export function textField(label: string, name: string, value = '', help: string 
 export function ownerField(user: string) {
   const groups = window.rusticalUser.memberships
   return html`<label class="field"><span class="field__label">${t("Belongs to", "Appartient à")}</span><span class="select-wrap">
-    <select class="select" name="owner"><option value=${user}>${t("You", "Vous")}</option>
+    <select class="select" name="owner"><option value=${user}>${t("You", "Toi")}</option>
       ${groups.map(g => html`<option value=${g}>${g}${t(", shared with the group", ", partagé avec le groupe")}</option>`)}
-    </select></span><span class="field__help">${t("This can't be changed later.", "Ce choix est définitif.")}</span></label>`
+    </select></span><span class="field__help">${t("You can't change this later.", "Impossible à changer plus tard.")}</span></label>`
 }
 
 // Apple's calendar colors (same list in src/penates/mod.rs).
@@ -100,7 +100,7 @@ export async function reason(response: Response): Promise<string> {
   if (response.status === 413) return t(`The file is too large. Diarium takes files up to ${LIMIT_MB} MB.`, `Le fichier est trop gros. Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo.`)
   const text = (await response.text()).trim()
   if (text && !text.startsWith('<') && text.length < 300) return text
-  return t(`That didn't work (error ${response.status}).`, `Cela n'a pas fonctionné (erreur ${response.status}).`)
+  return t(`That didn't work (error ${response.status}).`, `Ça n'a pas marché (erreur ${response.status}).`)
 }
 
 export function reloadWith(toast: string) {

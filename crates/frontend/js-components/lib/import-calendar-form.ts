@@ -42,7 +42,7 @@ export class ImportCalendarForm extends LitElement {
     if (this.tooLarge()) {
       this.error = t(
         `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`,
-        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul agenda à la fois et importez chaque fichier.`,
+        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exporte un seul agenda à la fois et importe chaque fichier.`,
       )
     }
     this.requestUpdate()
@@ -61,7 +61,7 @@ export class ImportCalendarForm extends LitElement {
           <input type="file" accept="text/calendar,.ics" @change=${e => this.choose(e)}></span></label>
         ${textField(t("Name", "Nom"), 'name', '', t("Filled in from the file when it has one.", "Repris du fichier quand il en a un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon('info')}<span>${t("This always makes a new calendar. It never changes one you already have.", "Ceci crée toujours un nouvel agenda, sans jamais modifier ceux que vous avez déjà.")}</span></p>`,
+        <p class="note">${icon('info')}<span>${t("This makes a new calendar. The ones you have don't change.", "Cela crée un nouvel agenda. Ceux que tu as ne changent pas.")}</span></p>`,
     })
   }
 

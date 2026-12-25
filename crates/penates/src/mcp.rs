@@ -428,7 +428,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             .french(
                 "invitation_send",
                 "Envoyer une invitation",
-                "Envoyer par mail ({kind}) « {title} », de {start} à {end} (dates modifiées : {edited_occurrences}), à {recipients}",
+                "Envoyer par e-mail ({kind}) « {title} », de {start} à {end} (dates modifiées : {edited_occurrences}), à {recipients}",
             )
             .french(
                 "invitation_respond",

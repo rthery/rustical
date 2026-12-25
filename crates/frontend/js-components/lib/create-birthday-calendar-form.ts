@@ -48,7 +48,7 @@ export class CreateBirthdayCalendarForm extends LitElement {
     e.preventDefault()
     this.displayname = field(e.target as HTMLFormElement, 'name')
     if (!this.displayname) {
-      this.error = t("Give it a name.", "Donnez-lui un nom.")
+      this.error = t("Give it a name.", "Donne-lui un nom.")
       return
     }
 

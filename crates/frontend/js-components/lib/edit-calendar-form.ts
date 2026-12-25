@@ -76,11 +76,11 @@ export class EditCalendarForm extends LitElement {
     }
     this.color = this.picked ?? this.color
     if (!this.displayname) {
-      this.error = t("Give it a name.", "Donnez-lui un nom.")
+      this.error = t("Give it a name.", "Donne-lui un nom.")
       return
     }
     if (!this.components.size) {
-      this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.")
+      this.error = t("Choose at least one thing it can hold.", "Choisis au moins une chose qu'il peut contenir.")
       return
     }
     let response = await fetch(`/caldav/principal/${this.principal}/${this.cal_id}`, {
