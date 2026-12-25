@@ -6,7 +6,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use http::{HeaderMap, Method, StatusCode, header, request::Parts};
 use maud::{Html as Markup, html};
 use penates_ui::assets::Asset;
@@ -68,15 +68,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Shell {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let mut prefs = Prefs::from_headers(&parts.headers);
-        // Pages are English only for now.
-        prefs.lang = Lang::En;
         let links = parts.extract::<Extension<Links>>().await.ok();
         let limit = parts.extract::<Extension<PayloadLimit>>().await.ok();
         let (account_url, services) = links.map_or_else(
             || (None, Arc::from([])),
             |Extension(l)| (Some(l.account_url), l.services),
         );
+        // None without Atrium or until the person chose: the browser decides.
+        let own = services.iter().find(|s| s.id == rustical_penates::SERVICE);
+        let prefs = Prefs::signed_in(&parts.headers, own.and_then(|s| s.lang.as_deref()));
         Ok(Self {
             prefs,
             account_url,
@@ -106,12 +106,12 @@ pub enum Section {
 impl Section {
     const ALL: [Self; 4] = [Self::Calendars, Self::Books, Self::Devices, Self::Trash];
 
-    const fn label(self) -> &'static str {
+    pub const fn label(self, l: Lang) -> &'static str {
         match self {
-            Self::Calendars => "Calendars",
-            Self::Books => "Address books",
-            Self::Devices => "Devices",
-            Self::Trash => "Trash",
+            Self::Calendars => t(l, "Calendars", "Agendas"),
+            Self::Books => t(l, "Address books", "Carnets d'adresses"),
+            Self::Devices => t(l, "Devices", "Appareils"),
+            Self::Trash => t(l, "Trash", "Corbeille"),
         }
     }
 
@@ -134,7 +134,19 @@ impl Section {
     }
 }
 
+/// The text in the language of the page.
+pub const fn t<'a>(l: Lang, en: &'a str, fr: &'a str) -> &'a str {
+    match l {
+        Lang::En => en,
+        Lang::Fr => fr,
+    }
+}
+
 impl Shell {
+    pub const fn lang(&self) -> Lang {
+        self.prefs.lang
+    }
+
     /// Base URL apps reach this server at.
     pub fn origin(&self) -> String {
         format!("https://{}", self.host)
@@ -146,6 +158,7 @@ impl Shell {
 
     /// A signed-in page. `main` sits in the centred column.
     pub fn page(&self, user: &Principal, section: Section, title: &str, main: &Markup) -> Response {
+        let l = self.lang();
         let home = Section::Calendars.url(&user.id);
         let service = Service {
             id: "diarium",
@@ -160,7 +173,7 @@ impl Shell {
         let detail = if groups.is_empty() {
             user.id.clone()
         } else {
-            format!("{} · in group {groups}", user.id)
+            format!("{} · {} {groups}", user.id, t(l, "in group", "groupe"))
         };
         let settings = self.account_url.as_ref().map(|u| format!("{u}/account"));
         if let Some(settings) = &settings {
@@ -176,7 +189,7 @@ impl Shell {
                 @for s in Section::ALL {
                     a class=(class) href=(s.url(&user.id)) aria-current=[(s == section).then_some("page")] {
                         span class="tabbar__icon" { (icon(s.icon())) }
-                        span class="nav-item__label" { (s.label()) }
+                        span class="nav-item__label" { (s.label(l)) }
                     }
                 }
             }
@@ -195,15 +208,15 @@ impl Shell {
             div class="col" {
                 (main)
                 footer class="foot" {
-                    span { "Based on RustiCal " (env!("CARGO_PKG_VERSION")) }
-                    a href=(SOURCE_URL) { "Source code" }
-                    a href="/frontend/assets/licenses.html" { "Licenses" }
+                    span { (t(l, "Based on RustiCal", "Basé sur RustiCal")) " " (env!("CARGO_PKG_VERSION")) }
+                    a href=(SOURCE_URL) { (t(l, "Source code", "Code source")) }
+                    a href="/frontend/assets/licenses.html" { (t(l, "Licenses", "Licences")) }
                     @if self.account_url.is_none() {
-                        form method="post" action="/frontend/logout" { button class="link" { "Log out" } }
+                        form method="post" action="/frontend/logout" { button class="link" { (t(l, "Log out", "Se déconnecter")) } }
                     }
                 }
             }
-            nav class="tabbar" aria-label="Sections" { (links("tabbar__item")) }
+            nav class="tabbar" aria-label=(t(l, "Sections", "Rubriques")) { (links("tabbar__item")) }
             div id="diarium-data" hidden data-user=(data) data-icons=(ICONS.url()) data-limit=(self.limit_mb) {}
             script type="module" src="/frontend/assets/js/bundle.mjs" {}
         };
@@ -248,6 +261,7 @@ pub async fn load_error(
     req: Request,
     next: Next,
 ) -> Response {
+    let l = shell.lang();
     let get = req.method() == Method::GET;
     let res = next.run(req).await;
     let (Some(user), true) = (
@@ -260,41 +274,41 @@ pub async fn load_error(
         div class="alert" role="alert" {
             (icon("triangle-exclamation-point"))
             div class="alert__body" {
-                span { strong { "Couldn't load this page." } br; "Nothing is lost, and your devices keep what they already have." }
-                div { a class="btn btn--secondary" href="" { (icon("refresh-cw")) "Try again" } }
+                span { strong { (t(l, "Couldn't load this page.", "Impossible de charger cette page.")) } br; (t(l, "Nothing is lost, and your devices keep what they already have.", "Rien n'est perdu, et vos appareils gardent ce qu'ils ont déjà.")) }
+                div { a class="btn btn--secondary" href="" { (icon("refresh-cw")) (t(l, "Try again", "Réessayer")) } }
             }
         }
     };
-    let mut page = shell.page(&user, Section::Calendars, "Error", &main);
+    let mut page = shell.page(&user, Section::Calendars, t(l, "Error", "Erreur"), &main);
     *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
     page
 }
 
 /// Apple's calendar colors, offered by the color picker (same list in `lib/penates.ts`).
-const COLORS: [(&str, [u8; 3]); 11] = [
-    ("Red", [0xff, 0x3b, 0x30]),
-    ("Orange", [0xff, 0x95, 0x00]),
-    ("Yellow", [0xff, 0xcc, 0x00]),
-    ("Green", [0x34, 0xc7, 0x59]),
-    ("Teal", [0x30, 0xb0, 0xc7]),
-    ("Blue", [0x00, 0x7a, 0xff]),
-    ("Indigo", [0x58, 0x56, 0xd6]),
-    ("Purple", [0xaf, 0x52, 0xde]),
-    ("Pink", [0xff, 0x2d, 0x55]),
-    ("Brown", [0xa2, 0x84, 0x5e]),
-    ("Gray", [0x8e, 0x8e, 0x93]),
+const COLORS: [(&str, &str, [u8; 3]); 11] = [
+    ("Red", "Rouge", [0xff, 0x3b, 0x30]),
+    ("Orange", "Orange", [0xff, 0x95, 0x00]),
+    ("Yellow", "Jaune", [0xff, 0xcc, 0x00]),
+    ("Green", "Vert", [0x34, 0xc7, 0x59]),
+    ("Teal", "Turquoise", [0x30, 0xb0, 0xc7]),
+    ("Blue", "Bleu", [0x00, 0x7a, 0xff]),
+    ("Indigo", "Indigo", [0x58, 0x56, 0xd6]),
+    ("Purple", "Violet", [0xaf, 0x52, 0xde]),
+    ("Pink", "Rose", [0xff, 0x2d, 0x55]),
+    ("Brown", "Marron", [0xa2, 0x84, 0x5e]),
+    ("Gray", "Gris", [0x8e, 0x8e, 0x93]),
 ];
 
 /// Name of the offered color closest to `#rrggbb` or `#rrggbbaa`.
-pub fn color_name(color: Option<&str>) -> &'static str {
+pub fn color_name(l: Lang, color: Option<&str>) -> &'static str {
     let parse = |c: &str| {
         let hex = c.strip_prefix('#')?.get(..6)?;
         let v = u32::from_str_radix(hex, 16).ok()?;
-        let [_, r, g, b] = v.to_be_bytes();
-        Some([r, g, b])
+        let [_, rgb @ ..] = v.to_be_bytes();
+        Some(rgb)
     };
     let Some(rgb) = color.and_then(parse) else {
-        return "None";
+        return t(l, "None", "Aucune");
     };
     let distance = |other: &[u8; 3]| {
         rgb.iter()
@@ -304,44 +318,58 @@ pub fn color_name(color: Option<&str>) -> &'static str {
     };
     COLORS
         .iter()
-        .min_by_key(|(_, c)| distance(c))
-        .map_or("None", |(name, _)| name)
+        .min_by_key(|(_, _, c)| distance(c))
+        .map_or("", |(en, fr, _)| t(l, en, fr))
 }
 
-pub fn thousands(n: usize) -> String {
+pub fn thousands(l: Lang, n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(if l == Lang::Fr { '\u{202f}' } else { ',' });
         }
         out.push(c);
     }
     out
 }
 
-pub fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{} {}", thousands(n), if n == 1 { one } else { many })
+pub fn plural(l: Lang, n: usize, one: &str, many: &str) -> String {
+    let single = n == 1 || (n == 0 && l == Lang::Fr);
+    format!("{} {}", thousands(l, n), if single { one } else { many })
 }
 
 #[allow(clippy::cast_precision_loss)]
-pub fn size(bytes: u64) -> String {
+pub fn size(l: Lang, bytes: u64) -> String {
+    let fr = l == Lang::Fr;
     match bytes {
+        0..1_000 if fr => format!("{bytes} o"),
+        1_000..1_000_000 if fr => format!("{} ko", bytes / 1_000),
+        _ if fr => format!("{:.1} Mo", bytes as f64 / 1e6).replace('.', ","),
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{} kB", bytes / 1_000),
         _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
 }
 
-pub fn day(date: NaiveDateTime) -> String {
-    date.format("%-d %b").to_string()
+const MONTHS: [&str; 12] = [
+    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+    "déc.",
+];
+
+pub fn day(l: Lang, date: NaiveDateTime) -> String {
+    match l {
+        Lang::En => date.format("%-d %b").to_string(),
+        Lang::Fr => format!("{} {}", date.day(), MONTHS[date.month0() as usize]),
+    }
 }
 
 /// "today", "yesterday" or "11 Oct 2026".
-pub fn since(date: DateTime<Utc>) -> String {
+pub fn since(l: Lang, date: DateTime<Utc>) -> String {
     match (Utc::now().date_naive() - date.date_naive()).num_days() {
-        0 => "today".to_owned(),
-        1 => "yesterday".to_owned(),
+        0 => t(l, "today", "aujourd'hui").to_owned(),
+        1 => t(l, "yesterday", "hier").to_owned(),
+        _ if l == Lang::Fr => format!("le {} {}", day(l, date.naive_utc()), date.year()),
         _ => date.format("%-d %b %Y").to_string(),
     }
 }
@@ -366,10 +394,10 @@ pub fn dialog_button(class: &str, target: &str, glyph: &str, label: &str) -> Mar
 }
 
 /// A row that opens `href`, with a trailing control.
-pub fn row(href: &str, glyph: &str, name: &str, help: &str, trailing: &Markup) -> Markup {
+pub fn row(l: Lang, href: &str, glyph: &str, name: &str, help: &str, trailing: &Markup) -> Markup {
     html! {
         div class="list-row d-row" {
-            a class="d-row__open" href=(href) aria-label={ "Open " (name) } {}
+            a class="d-row__open" href=(href) aria-label={ (t(l, "Open", "Ouvrir")) " " (name) } {}
             span class="list-row__lead" aria-hidden="true" { (icon(glyph)) }
             div class="list-row__text" {
                 span class="list-row__label" { (name) }
@@ -381,18 +409,18 @@ pub fn row(href: &str, glyph: &str, name: &str, help: &str, trailing: &Markup) -
 }
 
 /// "Yours" and "Shared with the group" sections; no headings when nothing is shared.
-pub fn owned_sections(groups: &str, mine: &[Markup], shared: &[Markup]) -> Markup {
+pub fn owned_sections(l: Lang, groups: &str, mine: &[Markup], shared: &[Markup]) -> Markup {
     html! {
         @if !mine.is_empty() {
             section class="section" {
-                @if !shared.is_empty() { h2 { "Yours" } }
+                @if !shared.is_empty() { h2 { (t(l, "Yours", "Les vôtres")) } }
                 div class="list list--divided" { @for r in mine { (r) } }
             }
         }
         @if !shared.is_empty() {
             section class="section" {
-                h2 { "Shared with the " (groups) " group" }
-                p class="help" { "Everyone in the group can see and change these." }
+                h2 { (t(l, "Shared with the ", "Partagés avec le groupe ")) (groups) (t(l, " group", "")) }
+                p class="help" { (t(l, "Everyone in the group can see and change these.", "Tout le groupe peut les voir et les modifier.")) }
                 div class="list list--divided" { @for r in shared { (r) } }
             }
         }
@@ -416,11 +444,11 @@ pub fn trash_button(
 }
 
 /// Value with a copy button.
-pub fn copy_field(text: &str) -> Markup {
+pub fn copy_field(l: Lang, text: &str) -> Markup {
     html! {
         div class="copy" {
             code { (text) }
-            button class="btn btn--ghost" type="button" data-copy { (icon("copy")) span { "Copy" } }
+            button class="btn btn--ghost" type="button" data-copy { (icon("copy")) span { (t(l, "Copy", "Copier")) } }
         }
     }
 }
@@ -436,14 +464,14 @@ pub fn facts(items: &[(&str, String, Option<String>)]) -> Markup {
     }
 }
 
-pub fn technical(id: &str, synctoken: i64, push_topic: &str) -> Markup {
+pub fn technical(l: Lang, id: &str, synctoken: i64, push_topic: &str) -> Markup {
     html! {
         details class="tech" {
-            summary { (icon("chevron-right")) "Technical details" }
+            summary { (icon("chevron-right")) (t(l, "Technical details", "Détails techniques")) }
             (facts(&[
-                ("Id", id.to_owned(), None),
-                ("Sync token", synctoken.to_string(), None),
-                ("Push topic", push_topic.to_owned(), None),
+                (t(l, "Id", "Identifiant"), id.to_owned(), None),
+                (t(l, "Sync token", "Jeton de synchronisation"), synctoken.to_string(), None),
+                (t(l, "Push topic", "Sujet des notifications"), push_topic.to_owned(), None),
             ]))
         }
     }
@@ -473,18 +501,31 @@ mod tests {
 
     #[test]
     fn colors_map_to_the_nearest_name() {
-        assert_eq!(color_name(Some("#007AFF")), "Blue");
-        assert_eq!(color_name(Some("#0E7AF0FF")), "Blue");
-        assert_eq!(color_name(Some("#fe3a2f")), "Red");
-        assert_eq!(color_name(Some("tomato")), "None");
-        assert_eq!(color_name(None), "None");
+        assert_eq!(color_name(Lang::En, Some("#007AFF")), "Blue");
+        assert_eq!(color_name(Lang::En, Some("#0E7AF0FF")), "Blue");
+        assert_eq!(color_name(Lang::Fr, Some("#fe3a2f")), "Rouge");
+        assert_eq!(color_name(Lang::En, Some("tomato")), "None");
+        assert_eq!(color_name(Lang::Fr, None), "Aucune");
     }
 
     #[test]
     fn numbers() {
-        assert_eq!(plural(1286, "entry", "entries"), "1,286 entries");
-        assert_eq!(plural(1, "entry", "entries"), "1 entry");
-        assert_eq!(size(704_000), "704 kB");
-        assert_eq!(size(3_400_000), "3.4 MB");
+        assert_eq!(plural(Lang::En, 1286, "entry", "entries"), "1,286 entries");
+        assert_eq!(plural(Lang::En, 1, "entry", "entries"), "1 entry");
+        assert_eq!(size(Lang::En, 704_000), "704 kB");
+        assert_eq!(size(Lang::En, 3_400_000), "3.4 MB");
+        assert_eq!(
+            plural(Lang::Fr, 1286, "entrée", "entrées"),
+            "1\u{202f}286 entrées"
+        );
+        assert_eq!(plural(Lang::Fr, 0, "entrée", "entrées"), "0 entrée");
+        assert_eq!(size(Lang::Fr, 3_400_000), "3,4 Mo");
+    }
+
+    #[test]
+    fn dates() {
+        let at = DateTime::from_timestamp(1_791_712_800, 0).unwrap();
+        assert_eq!(since(Lang::En, at), "11 Oct 2026");
+        assert_eq!(since(Lang::Fr, at), "le 11 oct. 2026");
     }
 }

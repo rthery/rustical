@@ -2,7 +2,7 @@ import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
-import { alertBox, colorField, field, frame, holdsField, reason, reloadWith, textField, timezoneField } from "./penates.ts";
+import { alertBox, colorField, field, frame, holdsField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
 
 @customElement("edit-calendar-form")
 export class EditCalendarForm extends LitElement {
@@ -54,12 +54,12 @@ export class EditCalendarForm extends LitElement {
 
   override render() {
     return frame({
-      id: this.dialogId, title: 'Edit calendar', submit: 'Save',
+      id: this.dialogId, title: t("Edit calendar", "Modifier l'agenda"), submit: t("Save", "Enregistrer"),
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        ${textField('Name', 'name', this.displayname)}
-        ${textField('Description (optional)', 'description', this.description)}
+        ${textField(t("Name", "Nom"), 'name', this.displayname)}
+        ${textField(t("Description (optional)", "Description (facultative)"), 'description', this.description)}
         ${colorField(this.picked ?? this.color, hex => this.picked = hex)}
         ${this.plain ? html`${holdsField(this.components)}${timezoneField(this.timezones, this.timezone_id)}` : ''}`,
     })
@@ -76,11 +76,11 @@ export class EditCalendarForm extends LitElement {
     }
     this.color = this.picked ?? this.color
     if (!this.displayname) {
-      this.error = 'Give it a name.'
+      this.error = t("Give it a name.", "Donnez-lui un nom.")
       return
     }
     if (!this.components.size) {
-      this.error = 'Choose at least one thing it can hold.'
+      this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.")
       return
     }
     let response = await fetch(`/caldav/principal/${this.principal}/${this.cal_id}`, {
@@ -116,7 +116,7 @@ export class EditCalendarForm extends LitElement {
       this.error = await reason(response)
       return
     }
-    reloadWith('Saved')
+    reloadWith(t("Saved", "Enregistré"))
   }
 }
 

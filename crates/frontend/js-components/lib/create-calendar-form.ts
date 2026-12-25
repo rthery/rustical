@@ -2,7 +2,7 @@ import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
-import { alertBox, colorField, field, frame, holdsField, icon, more, ownerField, reason, reloadWith, textField, timezoneField } from "./penates.ts";
+import { alertBox, colorField, field, frame, holdsField, icon, more, ownerField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
 
 @customElement("create-calendar-form")
 export class CreateCalendarForm extends LitElement {
@@ -48,15 +48,15 @@ export class CreateCalendarForm extends LitElement {
       aria-pressed=${String(this.isSubscription === subscription)}
       @click=${() => { this.isSubscription = subscription; this.error = '' }}>${icon(glyph)}${label}</button>`
     return frame({
-      id: this.dialogId, title: 'New calendar', submit: this.isSubscription ? 'Subscribe' : 'Create calendar',
+      id: this.dialogId, title: t("New calendar", "Nouvel agenda"), submit: this.isSubscription ? t("Subscribe", "S'abonner") : t("Create calendar", "Créer l'agenda"),
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        <div class="seg seg--2" role="group" aria-label="Type">${kind(false, 'calendar', 'Calendar')}${kind(true, 'globe', 'Subscription')}</div>
-        <div ?hidden=${!this.isSubscription}>${textField('Calendar address', 'url', '', 'A link to an .ics file. Your apps download the events from it.', 'https://')}</div>
-        ${textField('Name', 'name', '', undefined, this.isSubscription ? 'School holidays' : 'Sports club')}
+        <div class="seg seg--2" role="group" aria-label="Type">${kind(false, 'calendar', t("Calendar", "Agenda"))}${kind(true, 'globe', t("Subscription", "Abonnement"))}</div>
+        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), 'url', '', t("A link to an .ics file. Your apps download the events from it.", "Un lien vers un fichier .ics. Vos applications y prennent les événements."), 'https://')}</div>
+        ${textField(t("Name", "Nom"), 'name', '', undefined, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
-        ${textField('Description (optional)', 'description')}
+        ${textField(t("Description (optional)", "Description (facultative)"), 'description')}
         ${colorField(this.color, hex => this.color = hex)}
         ${more(html`${holdsField(new Set(['VEVENT', 'VTODO']))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`,
     })
@@ -73,15 +73,15 @@ export class CreateCalendarForm extends LitElement {
     this.subscriptionUrl = this.isSubscription ? field(form, 'url') : null
     this.components = new Set(new FormData(form).getAll('comp') as string[])
     if (!this.displayname) {
-      this.error = 'Give it a name.'
+      this.error = t("Give it a name.", "Donnez-lui un nom.")
       return
     }
     if (!this.components.size) {
-      this.error = 'Choose at least one thing it can hold.'
+      this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.")
       return
     }
     if (this.isSubscription && !/^https:\/\/./.test(this.subscriptionUrl)) {
-      this.error = 'The address must start with https://'
+      this.error = t("The address must start with https://", "L'adresse doit commencer par https://")
       return
     }
 
@@ -118,7 +118,7 @@ export class CreateCalendarForm extends LitElement {
       this.error = await reason(response)
       return
     }
-    reloadWith(`${this.displayname} created`)
+    reloadWith(`${this.displayname} ${t("created", "créé")}`)
   }
 }
 

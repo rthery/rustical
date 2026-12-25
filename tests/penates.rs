@@ -51,6 +51,7 @@ fn fake_atrium(dir: &Path) -> tokio::task::JoinHandle<()> {
 fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::JoinHandle<()> {
     let listener = bind_socket(&socket_path(dir, "atrium")).unwrap();
     tokio::spawn(async move {
+        let mut lang = None;
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let current = *state.lock().unwrap();
@@ -75,10 +76,18 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
                         name: id.to_owned(),
                         url: format!("https://{id}.test/"),
                         latin_icons: false,
+                        lang: lang.clone(),
                     });
                     write_message(&mut stream, &Reply::Ok(list.to_vec()))
                         .await
                         .unwrap();
+                }
+                AtriumRequest::SetLanguage {
+                    user_id, lang: new, ..
+                } => {
+                    assert_eq!(user_id, romain().id);
+                    lang = Some(new);
+                    write_message(&mut stream, &Reply::Ok(())).await.unwrap();
                 }
                 _ => write_message(&mut stream, &Reply::<()>::Error("unsupported".into()))
                     .await
@@ -419,6 +428,75 @@ async fn signing_out_ends_the_diarium_session() {
     let res = send(&ctx.app, page(&cookie)).await;
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     assert!(location(&res).starts_with("/auth/login"));
+    atrium.abort();
+    ctx.push.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_follow_the_language_of_the_member() {
+    let ctx = setup().await;
+    let atrium = fake_atrium(ctx.dir.path());
+    let choose = |cookie: Option<&str>, origin: &str, body: &str| {
+        let mut req = Request::post("/auth/lang")
+            .header(header::HOST, "127.0.0.1:7105")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        req.body(Body::from(body.to_owned())).unwrap()
+    };
+    let page = async |cookie: &str, path: &str, browser: &str| {
+        let mut req = get(&format!("/frontend/user/romain{path}"), Some(cookie));
+        req.headers_mut()
+            .insert(header::ACCEPT_LANGUAGE, browser.parse().unwrap());
+        let res = send(&ctx.app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        body_text(res).await
+    };
+    let french = r#"{"lang":"fr"}"#;
+    let unknown = "__Host-diarium=unknown";
+    for cookie in [None, Some(unknown)] {
+        let res = send(&ctx.app, choose(cookie, ORIGIN, french)).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let cookie = sign_in(&ctx.app).await;
+    // Nothing chosen: the browser decides.
+    assert!(
+        page(&cookie, "/calendar", "en")
+            .await
+            .contains("New calendar")
+    );
+    assert!(
+        page(&cookie, "/calendar", "fr")
+            .await
+            .contains("Nouvel agenda")
+    );
+
+    let res = send(
+        &ctx.app,
+        choose(Some(&cookie), "https://evil.example", french),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = send(&ctx.app, choose(Some(&cookie), ORIGIN, french)).await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    for (path, text) in [
+        ("/calendar", "Nouvel agenda"),
+        ("/addressbook", "Nouveau carnet d'adresses"),
+        ("", "Connecter un appareil"),
+        ("/trash", "La corbeille est vide"),
+    ] {
+        let body = page(&cookie, path, "en").await;
+        assert!(body.contains(r#"<html lang="fr""#), "{path}: {body}");
+        assert!(body.contains(text), "{path}: {body}");
+    }
+
+    let res = send(&ctx.app, post_form("/auth/logout", Some(&cookie), "")).await;
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let res = send(&ctx.app, choose(Some(&cookie), ORIGIN, french)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     atrium.abort();
     ctx.push.abort();
 }

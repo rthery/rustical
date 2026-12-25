@@ -2934,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "penates-core"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=b8d042f5c2666a6b824c0386548374d2e0b91ea0#b8d042f5c2666a6b824c0386548374d2e0b91ea0"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=3712c3f4bb41e3f2de6475dd8c0900154791e5bc#3712c3f4bb41e3f2de6475dd8c0900154791e5bc"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2960,7 +2960,7 @@ dependencies = [
 [[package]]
 name = "penates-ui"
 version = "0.1.0"
-source = "git+file:///Users/romain/Projects/personal/penates?rev=b8d042f5c2666a6b824c0386548374d2e0b91ea0#b8d042f5c2666a6b824c0386548374d2e0b91ea0"
+source = "git+file:///Users/romain/Projects/personal/penates?rev=3712c3f4bb41e3f2de6475dd8c0900154791e5bc#3712c3f4bb41e3f2de6475dd8c0900154791e5bc"
 dependencies = [
  "axum",
  "maud",

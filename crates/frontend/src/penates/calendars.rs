@@ -2,11 +2,12 @@
 
 use axum::response::Response;
 use maud::{Html as Markup, html};
+use penates_ui::Lang;
 use rustical_store::{Calendar, CollectionMetadata, auth::Principal};
 
 use super::{
     Section, Shell, color_name, copy_field, dialog_button, empty, facts, icon, is_birthday, note,
-    owned_sections, page_head, plural, row, size, technical, thousands, trash_button,
+    owned_sections, page_head, plural, row, size, t, technical, thousands, trash_button,
 };
 
 fn name(cal: &Calendar) -> &str {
@@ -31,27 +32,37 @@ fn page_url(cal: &Calendar) -> String {
     format!("/frontend/user/{}/calendar/{}", cal.principal, cal.id)
 }
 
-fn components(cal: &Calendar) -> Vec<&'static str> {
+fn components(l: Lang, cal: &Calendar) -> Vec<&'static str> {
     cal.components
         .iter()
         .map(|c| match c.as_str() {
-            "VEVENT" => "Events",
-            "VTODO" => "Tasks",
+            "VEVENT" => t(l, "Events", "Événements"),
+            "VTODO" => t(l, "Tasks", "Tâches"),
             _ => "Journal",
         })
         .collect()
 }
 
-fn help(meta: &CollectionMetadata, cal: &Calendar) -> String {
+fn help(l: Lang, meta: &CollectionMetadata, cal: &Calendar) -> String {
     if cal.subscription_url.is_some() {
-        "Subscription".to_owned()
+        t(l, "Subscription", "Abonnement").to_owned()
     } else if is_birthday(&cal.id) {
-        "Birthdays from an address book".to_owned()
+        t(
+            l,
+            "Birthdays from an address book",
+            "Anniversaires d'un carnet d'adresses",
+        )
+        .to_owned()
     } else {
         format!(
             "{} · {}",
-            plural(meta.len, "entry", "entries"),
-            components(cal).join(", ").to_lowercase()
+            plural(
+                l,
+                meta.len,
+                t(l, "entry", "entrée"),
+                t(l, "entries", "entrées")
+            ),
+            components(l, cal).join(", ").to_lowercase()
         )
     }
 }
@@ -74,30 +85,31 @@ fn edit_dialog(id: &str, cal: &Calendar) -> Markup {
     }
 }
 
-fn menu_row(meta: &CollectionMetadata, cal: &Calendar) -> (Markup, Markup) {
+fn menu_row(l: Lang, meta: &CollectionMetadata, cal: &Calendar) -> (Markup, Markup) {
     let key = format!("{}-{}", cal.principal, cal.id);
     let menu = format!("menu-{key}");
     let edit = format!("edit-{key}");
     let name = name(cal);
     let trailing = html! {
-        @if cal.subscription_url.is_some() || is_birthday(&cal.id) { span class="tag only-desk" { "Read only" } }
-        button class="icon-btn" type="button" popovertarget=(menu) aria-label={ "Actions for " (name) } { (icon("ellipsis-vertical")) }
+        @if cal.subscription_url.is_some() || is_birthday(&cal.id) { span class="tag only-desk" { (t(l, "Read only", "Lecture seule")) } }
+        button class="icon-btn" type="button" popovertarget=(menu) aria-label={ (t(l, "Actions for", "Actions pour")) " " (name) } { (icon("ellipsis-vertical")) }
         div class="popover menu" id=(menu) popover {
             p class="menu__label only-phone" { (name) }
-            button class="menu__item" type="button" commandfor=(edit) command="show-modal" { (icon("pencil")) "Edit" }
+            button class="menu__item" type="button" commandfor=(edit) command="show-modal" { (icon("pencil")) (t(l, "Edit", "Modifier")) }
             @if cal.subscription_url.is_none() {
-                a class="menu__item" href=(dav(cal)) download={ (name) ".ics" } { (icon("download")) "Export .ics file" }
+                a class="menu__item" href=(dav(cal)) download={ (name) ".ics" } { (icon("download")) (t(l, "Export .ics file", "Exporter en fichier .ics")) }
             }
             div class="menu__sep" {}
-            (trash_button("menu__item", &dav(cal), &format!("{}/restore", page_url(cal)), name, "", "Move to trash"))
+            (trash_button("menu__item", &dav(cal), &format!("{}/restore", page_url(cal)), name, "", t(l, "Move to trash", "Mettre à la corbeille")))
         }
     };
     (
         row(
+            l,
             &page_url(cal),
             glyph(cal),
             name,
-            &help(meta, cal),
+            &help(l, meta, cal),
             &trailing,
         ),
         edit_dialog(&edit, cal),
@@ -111,10 +123,10 @@ fn create_dialogs(user: &Principal) -> Markup {
     }
 }
 
-fn create_actions() -> Markup {
+fn create_actions(l: Lang) -> Markup {
     html! {
-        (dialog_button("btn btn--secondary", "import-calendar", "upload", "Import"))
-        (dialog_button("btn btn--primary", "new-calendar", "plus", "New calendar"))
+        (dialog_button("btn btn--secondary", "import-calendar", "upload", t(l, "Import", "Importer")))
+        (dialog_button("btn btn--primary", "new-calendar", "plus", t(l, "New calendar", "Nouvel agenda")))
     }
 }
 
@@ -123,11 +135,12 @@ pub fn list(
     user: &Principal,
     calendars: &[(CollectionMetadata, Calendar)],
 ) -> Response {
+    let l = shell.lang();
     let mut mine = Vec::new();
     let mut shared = Vec::new();
     let mut dialogs = Vec::with_capacity(calendars.len());
     for (meta, cal) in calendars {
-        let (row, dialog) = menu_row(meta, cal);
+        let (row, dialog) = menu_row(l, meta, cal);
         dialogs.push(dialog);
         if cal.principal == user.id {
             mine.push(row);
@@ -139,110 +152,145 @@ pub fn list(
     let actions = if empty_list {
         html! {}
     } else {
-        create_actions()
+        create_actions(l)
     };
     let main = html! {
-        (page_head("Calendars", None, &actions))
+        (page_head(Section::Calendars.label(l), None, &actions))
         @if empty_list {
-            (empty("calendar", "No calendars yet. Make one, or import an .ics file from your current calendar.", &create_actions()))
+            (empty("calendar", t(l, "No calendars yet. Make one, or import an .ics file from your current calendar.", "Pas encore d'agenda. Créez-en un, ou importez un fichier .ics de votre agenda actuel."), &create_actions(l)))
         } @else {
-            (owned_sections(&user.memberships_without_self().join(", "), &mine, &shared))
+            (owned_sections(l, &user.memberships_without_self().join(", "), &mine, &shared))
             (note("info", &html! {
-                "Add and edit events in your phone's or computer's own app. "
-                a class="link" href={ "/frontend/user/" (user.id) } { "Connect a device" }
+                (t(l, "Add and edit events in your phone's or computer's own app.", "Ajoutez et modifiez les événements dans l'application de votre téléphone ou de votre ordinateur.")) " "
+                a class="link" href={ "/frontend/user/" (user.id) } { (t(l, "Connect a device", "Connecter un appareil")) }
             }))
         }
         (create_dialogs(user))
         @for d in &dialogs { (d) }
     };
-    shell.page(user, Section::Calendars, "Calendars", &main)
+    shell.page(user, Section::Calendars, Section::Calendars.label(l), &main)
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn one(shell: &Shell, user: &Principal, meta: &CollectionMetadata, cal: &Calendar) -> Response {
+    let l = shell.lang();
     let name = name(cal);
     let is_own = cal.principal == user.id;
     let read_only = cal.subscription_url.is_some() || is_birthday(&cal.id);
     let trashed = cal.deleted_at.is_some();
     let actions = html! {
         @if !trashed {
-            (dialog_button("btn btn--secondary", "edit", "pencil", "Edit"))
+            (dialog_button("btn btn--secondary", "edit", "pencil", t(l, "Edit", "Modifier")))
             @if cal.subscription_url.is_none() {
-                a class="btn btn--secondary" href=(dav(cal)) download={ (name) ".ics" } { (icon("download")) "Export" }
+                a class="btn btn--secondary" href=(dav(cal)) download={ (name) ".ics" } { (icon("download")) (t(l, "Export", "Exporter")) }
             }
             (trash_button("btn btn--ghost btn--destructive", &dav(cal), &format!("{}/restore", page_url(cal)), name,
-                &format!("/frontend/user/{}/calendar", user.id), "Move to trash"))
+                &format!("/frontend/user/{}/calendar", user.id), t(l, "Move to trash", "Mettre à la corbeille")))
         }
     };
     let owner = if is_own {
-        ("Belongs to", "You".to_owned(), None)
+        (
+            t(l, "Belongs to", "Appartient à"),
+            t(l, "You", "Vous").to_owned(),
+            None,
+        )
     } else {
         (
-            "Belongs to",
-            format!("The {} group", cal.principal),
-            Some("Everyone in the group can see and change it.".to_owned()),
+            t(l, "Belongs to", "Appartient à"),
+            format!(
+                "{}{}{}",
+                t(l, "The ", "Groupe "),
+                cal.principal,
+                t(l, " group", "")
+            ),
+            Some(
+                t(
+                    l,
+                    "Everyone in the group can see and change it.",
+                    "Tout le groupe peut le voir et le modifier.",
+                )
+                .to_owned(),
+            ),
         )
     };
     let mut items = vec![owner];
     if cal.subscription_url.is_some() {
         items.push((
             "Type",
-            "Subscription".to_owned(),
-            Some("Read only.".to_owned()),
+            t(l, "Subscription", "Abonnement").to_owned(),
+            Some(t(l, "Read only.", "Lecture seule.").to_owned()),
         ));
     } else if is_birthday(&cal.id) {
         items.push((
             "Type",
-            "Birthdays".to_owned(),
-            Some("Read only. Follows an address book.".to_owned()),
+            t(l, "Birthdays", "Anniversaires").to_owned(),
+            Some(
+                t(
+                    l,
+                    "Read only. Follows an address book.",
+                    "Lecture seule. Suit un carnet d'adresses.",
+                )
+                .to_owned(),
+            ),
         ));
     }
     items.push((
-        "Color in calendar apps",
-        color_name(cal.meta.color.as_deref()).to_owned(),
+        t(l, "Color in calendar apps", "Couleur dans les applications"),
+        color_name(l, cal.meta.color.as_deref()).to_owned(),
         None,
     ));
     if !read_only {
-        items.push(("Can hold", components(cal).join(", "), None));
         items.push((
-            "Time zone",
+            t(l, "Can hold", "Peut contenir"),
+            components(l, cal).join(", "),
+            None,
+        ));
+        items.push((
+            t(l, "Time zone", "Fuseau horaire"),
             cal.timezone_id
                 .clone()
-                .unwrap_or_else(|| "No time zone".to_owned()),
+                .unwrap_or_else(|| t(l, "No time zone", "Aucun fuseau horaire").to_owned()),
             None,
         ));
     }
     if cal.subscription_url.is_none() {
         items.push((
-            "Entries",
-            format!("{} ({})", thousands(meta.len), size(meta.size)),
+            t(l, "Entries", "Entrées"),
+            format!("{} ({})", thousands(l, meta.len), size(l, meta.size)),
             (meta.deleted_len > 0).then(|| {
                 format!(
-                    "{} still kept on the server.",
-                    plural(meta.deleted_len, "deleted one", "deleted ones")
+                    "{} {}",
+                    plural(
+                        l,
+                        meta.deleted_len,
+                        t(l, "deleted one", "supprimé"),
+                        t(l, "deleted ones", "supprimés")
+                    ),
+                    t(l, "still kept on the server.", "encore sur le serveur.")
                 )
             }),
         ));
     }
     let main = html! {
-        a class="btn btn--ghost back" href={ "/frontend/user/" (user.id) "/calendar" } { (icon("arrow-left")) "Calendars" }
+        a class="btn btn--ghost back" href={ "/frontend/user/" (user.id) "/calendar" } { (icon("arrow-left")) (Section::Calendars.label(l)) }
         (page_head(name, cal.meta.description.as_deref(), &actions))
         @if trashed {
-            (note("trash", &html! { "This calendar is in the " a class="link" href={ "/frontend/user/" (user.id) "/trash" } { "trash" } "." }))
+            (note("trash", &html! { (t(l, "This calendar is in the", "Cet agenda est dans la")) " " a class="link" href={ "/frontend/user/" (user.id) "/trash" } { (t(l, "trash", "corbeille")) } "." }))
         }
         (facts(&items))
         @if let Some(url) = &cal.subscription_url {
             section class="section" {
-                h2 { "Subscribed address" }
-                (copy_field(url))
-                p class="help" { "Diarium only keeps this address. Each calendar app downloads the events from it, so nobody can edit them here." }
+                h2 { (t(l, "Subscribed address", "Adresse de l'abonnement")) }
+                (copy_field(l, url))
+                p class="help" { (t(l, "Diarium only keeps this address. Each calendar app downloads the events from it, so nobody can edit them here.", "Diarium ne garde que cette adresse. Chaque application d'agenda y prend les événements, donc personne ne peut les modifier ici.")) }
             }
         }
         section class="section" {
-            h2 { "Address for apps" }
-            (copy_field(&format!("{}{}", shell.origin(), dav(cal))))
-            p class="help" { "Connected devices find this by themselves. Copy it only for an app that asks for one calendar." }
+            h2 { (t(l, "Address for apps", "Adresse pour les applications")) }
+            (copy_field(l, &format!("{}{}", shell.origin(), dav(cal))))
+            p class="help" { (t(l, "Connected devices find this by themselves. Copy it only for an app that asks for one calendar.", "Les appareils connectés la trouvent seuls. Copiez-la seulement pour une application qui demande un seul agenda.")) }
         }
-        (technical(&cal.id, cal.synctoken, &cal.push_topic))
+        (technical(l, &cal.id, cal.synctoken, &cal.push_topic))
         (edit_dialog("edit", cal))
     };
     shell.page(user, Section::Calendars, name, &main)

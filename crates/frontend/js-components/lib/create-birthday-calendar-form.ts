@@ -1,7 +1,7 @@
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { alertBox, colorField, field, frame, reason, reloadWith, textField } from "./penates.ts";
+import { alertBox, colorField, field, frame, reason, reloadWith, textField, t } from "./penates.ts";
 
 @customElement("create-birthday-calendar-form")
 export class CreateBirthdayCalendarForm extends LitElement {
@@ -34,12 +34,12 @@ export class CreateBirthdayCalendarForm extends LitElement {
 
   override render() {
     return frame({
-      id: this.dialogId, title: 'Make a birthday calendar', submit: 'Create calendar',
+      id: this.dialogId, title: t("Make a birthday calendar", "Créer un agenda d'anniversaires"), submit: t("Create calendar", "Créer l'agenda"),
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        <p class="muted">Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.</p>
-        ${textField('Name', 'name', this.displayname)}
+        <p class="muted">${t(`Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.`, `Les anniversaires du carnet ${this.book} y apparaissent. Il est en lecture seule et suit le carnet d'adresses.`)}</p>
+        ${textField(t("Name", "Nom"), 'name', this.displayname)}
         ${colorField(this.color, hex => this.color = hex)}`,
     })
   }
@@ -48,7 +48,7 @@ export class CreateBirthdayCalendarForm extends LitElement {
     e.preventDefault()
     this.displayname = field(e.target as HTMLFormElement, 'name')
     if (!this.displayname) {
-      this.error = 'Give it a name.'
+      this.error = t("Give it a name.", "Donnez-lui un nom.")
       return
     }
 
@@ -83,7 +83,7 @@ export class CreateBirthdayCalendarForm extends LitElement {
       this.error = await reason(response)
       return
     }
-    reloadWith(`${this.displayname} created`)
+    reloadWith(`${this.displayname} ${t("created", "créé")}`)
   }
 }
 

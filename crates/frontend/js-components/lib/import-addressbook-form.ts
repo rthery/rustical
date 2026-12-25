@@ -1,7 +1,7 @@
 import { html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { alertBox, field, frame, icon, LIMIT_MB, ownerField, reason, reloadWith, textField } from "./penates.ts";
+import { alertBox, field, frame, icon, LIMIT_MB, ownerField, reason, reloadWith, textField, t } from "./penates.ts";
 
 @customElement("import-addressbook-form")
 export class ImportAddressbookForm extends LitElement {
@@ -36,7 +36,10 @@ export class ImportAddressbookForm extends LitElement {
     this.error = ''
     this.file = (e.target as HTMLInputElement).files?.[0] ?? null
     if (this.tooLarge()) {
-      this.error = `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`
+      this.error = t(
+        `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`,
+        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul carnet d'adresses à la fois et importez chaque fichier.`,
+      )
     }
     this.requestUpdate()
     await this.updateComplete
@@ -46,15 +49,15 @@ export class ImportAddressbookForm extends LitElement {
 
   override render() {
     return frame({
-      id: this.dialogId, title: 'Import contacts', submit: 'Import', disabled: !this.file || this.tooLarge() || this.busy,
+      id: this.dialogId, title: t("Import contacts", "Importer des contacts"), submit: t("Import", "Importer"), disabled: !this.file || this.tooLarge() || this.busy,
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        <label class="file">${icon('file-up')}<span><strong>Choose a .vcf file</strong><span class="help">Up to ${LIMIT_MB} MB</span>
+        <label class="file">${icon('file-up')}<span><strong>${t("Choose a .vcf file", "Choisir un fichier .vcf")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/vcard,.vcf" @change=${e => this.choose(e)}></span></label>
-        ${textField('Name', 'name', '', "Contact files don't carry a name, so choose one.")}
+        ${textField(t("Name", "Nom"), 'name', '', t("Contact files don't carry a name, so choose one.", "Un fichier de contacts n'a pas de nom, choisissez-en un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon('info')}<span>This always makes a new address book. It never changes one you already have.</span></p>`,
+        <p class="note">${icon('info')}<span>${t("This always makes a new address book. It never changes one you already have.", "Ceci crée toujours un nouveau carnet d'adresses, sans jamais modifier ceux que vous avez déjà.")}</span></p>`,
     })
   }
 
@@ -64,7 +67,7 @@ export class ImportAddressbookForm extends LitElement {
     const form = e.target as HTMLFormElement
     const name = field(form, 'name')
     if (!name) {
-      this.error = 'Give it a name.'
+      this.error = t("Give it a name.", "Donnez-lui un nom.")
       return
     }
     const url = `/carddav/principal/${field(form, 'owner')}/${self.crypto.randomUUID()}`
@@ -87,7 +90,7 @@ export class ImportAddressbookForm extends LitElement {
       })
       if (named.status >= 400) console.error('naming the import failed', named.status)
     }
-    reloadWith(name ? `${name} imported` : 'Imported')
+    reloadWith(name ? `${name} ${t("imported", "importé")}` : t("Imported", "Importé"))
   }
 }
 

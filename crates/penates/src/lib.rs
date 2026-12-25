@@ -31,6 +31,7 @@ use penates_core::http::{
 };
 use penates_core::mcp::McpServer;
 use penates_core::tokens::Limiter;
+use penates_ui::Prefs;
 use rustical_store::auth::{AuthenticationProvider, Principal, PrincipalType};
 use serde::Deserialize;
 
@@ -443,7 +444,9 @@ async fn authenticate<AP: AuthenticationProvider>(
                 Some(principal)
             }
             Err(PrincipalError::Conflict) if browser => {
-                return pages::name_taken(req.headers(), &user.name, &p.atrium_url);
+                let lang = p.sessions.lang(&user);
+                let prefs = Prefs::signed_in(req.headers(), lang.as_deref());
+                return pages::name_taken(prefs, &user.name, &p.atrium_url);
             }
             Err(e) => return e.into_response(),
         },

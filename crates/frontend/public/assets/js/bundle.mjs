@@ -4,8 +4,8 @@
 * Copyright 2019 Google LLC
 * SPDX-License-Identifier: BSD-3-Clause
 */
-var t$2 = globalThis;
-var e$2 = t$2.ShadowRoot && (void 0 === t$2.ShadyCSS || t$2.ShadyCSS.nativeShadow) && "adoptedStyleSheets" in Document.prototype && "replace" in CSSStyleSheet.prototype;
+var t$3 = globalThis;
+var e$2 = t$3.ShadowRoot && (void 0 === t$3.ShadyCSS || t$3.ShadyCSS.nativeShadow) && "adoptedStyleSheets" in Document.prototype && "replace" in CSSStyleSheet.prototype;
 var s$2 = Symbol();
 var o$4 = /* @__PURE__ */ new WeakMap();
 var n$3 = class {
@@ -30,7 +30,7 @@ var r$4 = (t) => new n$3("string" == typeof t ? t : t + "", void 0, s$2);
 var S$1 = (s, o) => {
 	if (e$2) s.adoptedStyleSheets = o.map((t) => t instanceof CSSStyleSheet ? t : t.styleSheet);
 	else for (const e of o) {
-		const o = document.createElement("style"), n = t$2.litNonce;
+		const o = document.createElement("style"), n = t$3.litNonce;
 		void 0 !== n && o.setAttribute("nonce", n), o.textContent = e.cssText, s.appendChild(o);
 	}
 };
@@ -274,9 +274,9 @@ y$1.elementStyles = [], y$1.shadowRootOptions = { mode: "open" }, y$1[d$1("eleme
 * Copyright 2017 Google LLC
 * SPDX-License-Identifier: BSD-3-Clause
 */
-var t$1 = globalThis;
+var t$2 = globalThis;
 var i$1 = (t) => t;
-var s$1 = t$1.trustedTypes;
+var s$1 = t$2.trustedTypes;
 var e = s$1 ? s$1.createPolicy("lit-html", { createHTML: (t) => t }) : void 0;
 var h = "$lit$";
 var o$2 = `lit$${Math.random().toFixed(9).slice(2)}$`;
@@ -535,8 +535,8 @@ var Z = class {
 		M(this, t);
 	}
 };
-var B = t$1.litHtmlPolyfillSupport;
-B?.(S, k), (t$1.litHtmlVersions ??= []).push("3.3.3");
+var B = t$2.litHtmlPolyfillSupport;
+B?.(S, k), (t$2.litHtmlVersions ??= []).push("3.3.3");
 var D = (t, i, s) => {
 	const e = s?.renderBefore ?? i;
 	let h = e._$litPart$;
@@ -584,7 +584,7 @@ o$1?.({ LitElement: i });
 * Copyright 2017 Google LLC
 * SPDX-License-Identifier: BSD-3-Clause
 */
-var t = (t) => (e, o) => {
+var t$1 = (t) => (e, o) => {
 	void 0 !== o ? o.addInitializer(() => {
 		customElements.define(t, e);
 	}) : customElements.define(t, e);
@@ -648,6 +648,8 @@ function escapeXml(unsafe) {
 	return unsafe.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
 // lib/penates.ts
+/** The text in the language of the page. */
+var t = (en, fr) => document.documentElement.lang.startsWith("fr") ? fr : en;
 var data = document.getElementById("diarium-data");
 var ICONS = data?.dataset.icons ?? "";
 var LIMIT_MB = Number(data?.dataset.limit ?? 4);
@@ -661,12 +663,12 @@ function frame(o) {
     <dialog class="dialog" id=${o.id} aria-labelledby="${o.id}-title" @close=${o.onClose}>
       <div class="dialog__head">
         <h2 class="dialog__title" id="${o.id}-title">${o.title}</h2>
-        <button class="icon-btn" type="button" commandfor=${o.id} command="close" aria-label="Close">${icon("x")}</button>
+        <button class="icon-btn" type="button" commandfor=${o.id} command="close" aria-label=${t("Close", "Fermer")}>${icon("x")}</button>
       </div>
       <form novalidate @submit=${o.onSubmit}>
         <div class="dialog__body"><div class="form">${o.body}</div></div>
         <div class="dialog__actions">
-          <button class="btn btn--ghost" type="button" commandfor=${o.id} command="close">Cancel</button>
+          <button class="btn btn--ghost" type="button" commandfor=${o.id} command="close">${t("Cancel", "Annuler")}</button>
           <button class="btn btn--primary" type="submit" ?disabled=${o.disabled}>${o.submit}</button>
         </div>
       </form>
@@ -678,24 +680,73 @@ function textField(label, name, value = "", help = A, placeholder = "") {
     ${help === A ? A : b`<span class="field__help">${help}</span>`}</label>`;
 }
 function ownerField(user) {
-	return b`<label class="field"><span class="field__label">Belongs to</span><span class="select-wrap">
-    <select class="select" name="owner"><option value=${user}>You</option>
-      ${window.rusticalUser.memberships.map((g) => b`<option value=${g}>${g}, shared with the group</option>`)}
-    </select></span><span class="field__help">This can't be changed later.</span></label>`;
+	const groups = window.rusticalUser.memberships;
+	return b`<label class="field"><span class="field__label">${t("Belongs to", "Appartient à")}</span><span class="select-wrap">
+    <select class="select" name="owner"><option value=${user}>${t("You", "Vous")}</option>
+      ${groups.map((g) => b`<option value=${g}>${g}${t(", shared with the group", ", partagé avec le groupe")}</option>`)}
+    </select></span><span class="field__help">${t("This can't be changed later.", "Ce choix est définitif.")}</span></label>`;
 }
 var COLORS = [
-	["Red", "#ff3b30"],
-	["Orange", "#ff9500"],
-	["Yellow", "#ffcc00"],
-	["Green", "#34c759"],
-	["Teal", "#30b0c7"],
-	["Blue", "#007aff"],
-	["Indigo", "#5856d6"],
-	["Purple", "#af52de"],
-	["Pink", "#ff2d55"],
-	["Brown", "#a2845e"],
-	["Gray", "#8e8e93"],
-	["None", ""]
+	[
+		"Red",
+		"#ff3b30",
+		"Rouge"
+	],
+	[
+		"Orange",
+		"#ff9500",
+		"Orange"
+	],
+	[
+		"Yellow",
+		"#ffcc00",
+		"Jaune"
+	],
+	[
+		"Green",
+		"#34c759",
+		"Vert"
+	],
+	[
+		"Teal",
+		"#30b0c7",
+		"Turquoise"
+	],
+	[
+		"Blue",
+		"#007aff",
+		"Bleu"
+	],
+	[
+		"Indigo",
+		"#5856d6",
+		"Indigo"
+	],
+	[
+		"Purple",
+		"#af52de",
+		"Violet"
+	],
+	[
+		"Pink",
+		"#ff2d55",
+		"Rose"
+	],
+	[
+		"Brown",
+		"#a2845e",
+		"Marron"
+	],
+	[
+		"Gray",
+		"#8e8e93",
+		"Gris"
+	],
+	[
+		"None",
+		"",
+		"Aucune"
+	]
 ];
 var rgb = (hex) => [
 	1,
@@ -710,35 +761,36 @@ function colorName(color) {
 }
 function colorField(value, pick) {
 	const current = colorName(value);
-	return b`<fieldset><legend class="field__label">Color in calendar apps</legend><div class="swatches">
-    ${COLORS.map(([name, hex]) => b`<button type="button" class="swatch swatch--${name.toLowerCase()}"
-      aria-pressed=${String(name === current)} @click=${() => pick(hex)}><i></i>${name}</button>`)}
+	return b`<fieldset><legend class="field__label">${t("Color in calendar apps", "Couleur dans les applications")}</legend><div class="swatches">
+    ${COLORS.map(([name, hex, fr]) => b`<button type="button" class="swatch swatch--${name.toLowerCase()}"
+      aria-pressed=${String(name === current)} @click=${() => pick(hex)}><i></i>${t(name, fr)}</button>`)}
   </div></fieldset>`;
 }
 function holdsField(components) {
-	return b`<fieldset><legend class="field__label">Can hold</legend><div class="checks">
-    ${[
-		["VEVENT", "Events"],
-		["VTODO", "Tasks"],
-		["VJOURNAL", "Journal entries"]
-	].map(([id, label]) => b`<label class="check-row">
+	const all = [
+		["VEVENT", t("Events", "Événements")],
+		["VTODO", t("Tasks", "Tâches")],
+		["VJOURNAL", t("Journal entries", "Entrées de journal")]
+	];
+	return b`<fieldset><legend class="field__label">${t("Can hold", "Peut contenir")}</legend><div class="checks">
+    ${all.map(([id, label]) => b`<label class="check-row">
       <input class="checkbox" type="checkbox" name="comp" value=${id} .defaultChecked=${components.has(id)}>${label}</label>`)}
   </div></fieldset>`;
 }
 function timezoneField(timezones, selected) {
-	return b`<label class="field"><span class="field__label">Time zone</span><span class="select-wrap">
+	return b`<label class="field"><span class="field__label">${t("Time zone", "Fuseau horaire")}</span><span class="select-wrap">
     <select class="select" name="tz">
-      <option value="">No time zone</option>
+      <option value="">${t("No time zone", "Aucun fuseau horaire")}</option>
       ${timezones.map((tz) => b`<option value=${tz} .defaultSelected=${tz === selected}>${tz}</option>`)}
-    </select></span><span class="field__help">Used for events that don't name one.</span></label>`;
+    </select></span><span class="field__help">${t("Used for events that don't name one.", "Pour les événements qui n'en indiquent pas.")}</span></label>`;
 }
-var more = (body) => b`<details class="tech"><summary>${icon("chevron-right")}More options</summary><div class="form">${body}</div></details>`;
+var more = (body) => b`<details class="tech"><summary>${icon("chevron-right")}${t("More options", "Plus d'options")}</summary><div class="form">${body}</div></details>`;
 var field = (form, name) => String(new FormData(form).get(name) ?? "").trim();
 async function reason(response) {
-	if (response.status === 413) return `The file is too large. Diarium takes files up to ${LIMIT_MB} MB.`;
+	if (response.status === 413) return t(`The file is too large. Diarium takes files up to ${LIMIT_MB} MB.`, `Le fichier est trop gros. Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo.`);
 	const text = (await response.text()).trim();
 	if (text && !text.startsWith("<") && text.length < 300) return text;
-	return `That didn't work (error ${response.status}).`;
+	return t(`That didn't work (error ${response.status}).`, `Cela n'a pas fonctionné (erreur ${response.status}).`);
 }
 function reloadWith(toast) {
 	sessionStorage.setItem("diarium-toast", JSON.stringify({ text: toast }));
@@ -772,15 +824,15 @@ var CreateAddressbookForm = class CreateAddressbookForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "New address book",
-			submit: "Create address book",
+			title: t("New address book", "Nouveau carnet d'adresses"),
+			submit: t("Create address book", "Créer le carnet d'adresses"),
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        ${textField("Name", "name", "", void 0, "Family")}
+        ${textField(t("Name", "Nom"), "name", "", void 0, t("Family", "Famille"))}
         ${ownerField(this.user)}
-        ${textField("Description (optional)", "description")}`
+        ${textField(t("Description (optional)", "Description (facultative)"), "description")}`
 		});
 	}
 	async submit(e) {
@@ -791,7 +843,7 @@ var CreateAddressbookForm = class CreateAddressbookForm extends i {
 		this.displayname = field(form, "name");
 		this.description = field(form, "description");
 		if (!this.displayname) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		let response = await fetch(`/carddav/principal/${this.principal || this.user}/${this.addr_id}`, {
@@ -812,13 +864,13 @@ var CreateAddressbookForm = class CreateAddressbookForm extends i {
 			this.error = await reason(response);
 			return;
 		}
-		reloadWith(`${this.displayname} created`);
+		reloadWith(`${this.displayname} ${t("created", "créé")}`);
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], CreateAddressbookForm.prototype, "dialogId", void 0);
 __decorate([r()], CreateAddressbookForm.prototype, "error", void 0);
 __decorate([n()], CreateAddressbookForm.prototype, "user", void 0);
-CreateAddressbookForm = __decorate([t("create-addressbook-form")], CreateAddressbookForm);
+CreateAddressbookForm = __decorate([t$1("create-addressbook-form")], CreateAddressbookForm);
 // lib/create-birthday-calendar-form.ts
 var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 	constructor(..._args) {
@@ -842,14 +894,14 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "Make a birthday calendar",
-			submit: "Create calendar",
+			title: t("Make a birthday calendar", "Créer un agenda d'anniversaires"),
+			submit: t("Create calendar", "Créer l'agenda"),
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        <p class="muted">Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.</p>
-        ${textField("Name", "name", this.displayname)}
+        <p class="muted">${t(`Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.`, `Les anniversaires du carnet ${this.book} y apparaissent. Il est en lecture seule et suit le carnet d'adresses.`)}</p>
+        ${textField(t("Name", "Nom"), "name", this.displayname)}
         ${colorField(this.color, (hex) => this.color = hex)}`
 		});
 	}
@@ -857,7 +909,7 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 		e.preventDefault();
 		this.displayname = field(e.target, "name");
 		if (!this.displayname) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		const order = Math.floor(Math.random() * 5e3);
@@ -884,7 +936,7 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 			this.error = await reason(response);
 			return;
 		}
-		reloadWith(`${this.displayname} created`);
+		reloadWith(`${this.displayname} ${t("created", "créé")}`);
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], CreateBirthdayCalendarForm.prototype, "dialogId", void 0);
@@ -894,7 +946,7 @@ __decorate([n()], CreateBirthdayCalendarForm.prototype, "addr_id", void 0);
 __decorate([n()], CreateBirthdayCalendarForm.prototype, "displayname", void 0);
 __decorate([n()], CreateBirthdayCalendarForm.prototype, "book", void 0);
 __decorate([r()], CreateBirthdayCalendarForm.prototype, "color", void 0);
-CreateBirthdayCalendarForm = __decorate([t("create-birthday-calendar-form")], CreateBirthdayCalendarForm);
+CreateBirthdayCalendarForm = __decorate([t$1("create-birthday-calendar-form")], CreateBirthdayCalendarForm);
 // lib/timezones.ts
 var timezonesPromise = null;
 async function getTimezones() {
@@ -936,17 +988,17 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 		}}>${icon(glyph)}${label}</button>`;
 		return frame({
 			id: this.dialogId,
-			title: "New calendar",
-			submit: this.isSubscription ? "Subscribe" : "Create calendar",
+			title: t("New calendar", "Nouvel agenda"),
+			submit: this.isSubscription ? t("Subscribe", "S'abonner") : t("Create calendar", "Créer l'agenda"),
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        <div class="seg seg--2" role="group" aria-label="Type">${kind(false, "calendar", "Calendar")}${kind(true, "globe", "Subscription")}</div>
-        <div ?hidden=${!this.isSubscription}>${textField("Calendar address", "url", "", "A link to an .ics file. Your apps download the events from it.", "https://")}</div>
-        ${textField("Name", "name", "", void 0, this.isSubscription ? "School holidays" : "Sports club")}
+        <div class="seg seg--2" role="group" aria-label="Type">${kind(false, "calendar", t("Calendar", "Agenda"))}${kind(true, "globe", t("Subscription", "Abonnement"))}</div>
+        <div ?hidden=${!this.isSubscription}>${textField(t("Calendar address", "Adresse de l'agenda"), "url", "", t("A link to an .ics file. Your apps download the events from it.", "Un lien vers un fichier .ics. Vos applications y prennent les événements."), "https://")}</div>
+        ${textField(t("Name", "Nom"), "name", "", void 0, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
-        ${textField("Description (optional)", "description")}
+        ${textField(t("Description (optional)", "Description (facultative)"), "description")}
         ${colorField(this.color, (hex) => this.color = hex)}
         ${more(b`${holdsField(/* @__PURE__ */ new Set(["VEVENT", "VTODO"]))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`
 		});
@@ -962,15 +1014,15 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 		this.subscriptionUrl = this.isSubscription ? field(form, "url") : null;
 		this.components = new Set(new FormData(form).getAll("comp"));
 		if (!this.displayname) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		if (!this.components.size) {
-			this.error = "Choose at least one thing it can hold.";
+			this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.");
 			return;
 		}
 		if (this.isSubscription && !/^https:\/\/./.test(this.subscriptionUrl)) {
-			this.error = "The address must start with https://";
+			this.error = t("The address must start with https://", "L'adresse doit commencer par https://");
 			return;
 		}
 		const order = Math.floor(Math.random() * 5e3);
@@ -999,7 +1051,7 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 			this.error = await reason(response);
 			return;
 		}
-		reloadWith(`${this.displayname} created`);
+		reloadWith(`${this.displayname} ${t("created", "créé")}`);
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], CreateCalendarForm.prototype, "dialogId", void 0);
@@ -1008,7 +1060,7 @@ __decorate([n()], CreateCalendarForm.prototype, "user", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "color", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "isSubscription", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "timezones", void 0);
-CreateCalendarForm = __decorate([t("create-calendar-form")], CreateCalendarForm);
+CreateCalendarForm = __decorate([t$1("create-calendar-form")], CreateCalendarForm);
 // lib/delete-button.ts
 var DeleteButton = class DeleteButton extends i {
 	constructor() {
@@ -1038,7 +1090,7 @@ var DeleteButton = class DeleteButton extends i {
 };
 __decorate([n({ type: Boolean })], DeleteButton.prototype, "trash", void 0);
 __decorate([n()], DeleteButton.prototype, "href", void 0);
-DeleteButton = __decorate([t("delete-button")], DeleteButton);
+DeleteButton = __decorate([t$1("delete-button")], DeleteButton);
 // lib/edit-addressbook-form.ts
 var EditAddressbookForm = class EditAddressbookForm extends i {
 	constructor(..._args) {
@@ -1059,14 +1111,14 @@ var EditAddressbookForm = class EditAddressbookForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "Edit address book",
-			submit: "Save",
+			title: t("Edit address book", "Modifier le carnet d'adresses"),
+			submit: t("Save", "Enregistrer"),
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        ${textField("Name", "name", this.displayname)}
-        ${textField("Description (optional)", "description", this.description)}`
+        ${textField(t("Name", "Nom"), "name", this.displayname)}
+        ${textField(t("Description (optional)", "Description (facultative)"), "description", this.description)}`
 		});
 	}
 	async submit(e) {
@@ -1075,7 +1127,7 @@ var EditAddressbookForm = class EditAddressbookForm extends i {
 		this.displayname = field(form, "name");
 		this.description = field(form, "description");
 		if (!this.displayname) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		let response = await fetch(`/carddav/principal/${this.principal}/${this.addr_id}`, {
@@ -1101,7 +1153,7 @@ var EditAddressbookForm = class EditAddressbookForm extends i {
 			this.error = await reason(response);
 			return;
 		}
-		reloadWith("Saved");
+		reloadWith(t("Saved", "Enregistré"));
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], EditAddressbookForm.prototype, "dialogId", void 0);
@@ -1110,7 +1162,7 @@ __decorate([n()], EditAddressbookForm.prototype, "principal", void 0);
 __decorate([n()], EditAddressbookForm.prototype, "addr_id", void 0);
 __decorate([n()], EditAddressbookForm.prototype, "displayname", void 0);
 __decorate([n()], EditAddressbookForm.prototype, "description", void 0);
-EditAddressbookForm = __decorate([t("edit-addressbook-form")], EditAddressbookForm);
+EditAddressbookForm = __decorate([t$1("edit-addressbook-form")], EditAddressbookForm);
 // lib/edit-calendar-form.ts
 var EditCalendarForm = class EditCalendarForm extends i {
 	createRenderRoot() {
@@ -1137,14 +1189,14 @@ var EditCalendarForm = class EditCalendarForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "Edit calendar",
-			submit: "Save",
+			title: t("Edit calendar", "Modifier l'agenda"),
+			submit: t("Save", "Enregistrer"),
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        ${textField("Name", "name", this.displayname)}
-        ${textField("Description (optional)", "description", this.description)}
+        ${textField(t("Name", "Nom"), "name", this.displayname)}
+        ${textField(t("Description (optional)", "Description (facultative)"), "description", this.description)}
         ${colorField(this.picked ?? this.color, (hex) => this.picked = hex)}
         ${this.plain ? b`${holdsField(this.components)}${timezoneField(this.timezones, this.timezone_id)}` : ""}`
 		});
@@ -1160,11 +1212,11 @@ var EditCalendarForm = class EditCalendarForm extends i {
 		}
 		this.color = this.picked ?? this.color;
 		if (!this.displayname) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		if (!this.components.size) {
-			this.error = "Choose at least one thing it can hold.";
+			this.error = t("Choose at least one thing it can hold.", "Choisissez au moins une chose qu'il peut contenir.");
 			return;
 		}
 		let response = await fetch(`/caldav/principal/${this.principal}/${this.cal_id}`, {
@@ -1197,7 +1249,7 @@ var EditCalendarForm = class EditCalendarForm extends i {
 			this.error = await reason(response);
 			return;
 		}
-		reloadWith("Saved");
+		reloadWith(t("Saved", "Enregistré"));
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], EditCalendarForm.prototype, "dialogId", void 0);
@@ -1215,7 +1267,7 @@ __decorate([n({ converter: {
 __decorate([n({ type: Boolean })], EditCalendarForm.prototype, "plain", void 0);
 __decorate([r()], EditCalendarForm.prototype, "picked", void 0);
 __decorate([r()], EditCalendarForm.prototype, "timezones", void 0);
-EditCalendarForm = __decorate([t("edit-calendar-form")], EditCalendarForm);
+EditCalendarForm = __decorate([t$1("edit-calendar-form")], EditCalendarForm);
 // lib/import-addressbook-form.ts
 var ImportAddressbookForm = class ImportAddressbookForm extends i {
 	constructor(..._args) {
@@ -1241,7 +1293,7 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 	async choose(e) {
 		this.error = "";
 		this.file = e.target.files?.[0] ?? null;
-		if (this.tooLarge()) this.error = `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`;
+		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one address book at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul carnet d'adresses à la fois et importez chaque fichier.`);
 		this.requestUpdate();
 		await this.updateComplete;
 		const input = this.querySelector("input[name=name]");
@@ -1250,18 +1302,18 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "Import contacts",
-			submit: "Import",
+			title: t("Import contacts", "Importer des contacts"),
+			submit: t("Import", "Importer"),
 			disabled: !this.file || this.tooLarge() || this.busy,
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        <label class="file">${icon("file-up")}<span><strong>Choose a .vcf file</strong><span class="help">Up to ${LIMIT_MB} MB</span>
+        <label class="file">${icon("file-up")}<span><strong>${t("Choose a .vcf file", "Choisir un fichier .vcf")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/vcard,.vcf" @change=${(e) => this.choose(e)}></span></label>
-        ${textField("Name", "name", "", "Contact files don't carry a name, so choose one.")}
+        ${textField(t("Name", "Nom"), "name", "", t("Contact files don't carry a name, so choose one.", "Un fichier de contacts n'a pas de nom, choisissez-en un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon("info")}<span>This always makes a new address book. It never changes one you already have.</span></p>`
+        <p class="note">${icon("info")}<span>${t("This always makes a new address book. It never changes one you already have.", "Ceci crée toujours un nouveau carnet d'adresses, sans jamais modifier ceux que vous avez déjà.")}</span></p>`
 		});
 	}
 	async submit(e) {
@@ -1270,7 +1322,7 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 		const form = e.target;
 		const name = field(form, "name");
 		if (!name) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		const url = `/carddav/principal/${field(form, "owner")}/${self.crypto.randomUUID()}`;
@@ -1293,7 +1345,7 @@ var ImportAddressbookForm = class ImportAddressbookForm extends i {
 			});
 			if (named.status >= 400) console.error("naming the import failed", named.status);
 		}
-		reloadWith(name ? `${name} imported` : "Imported");
+		reloadWith(name ? `${name} ${t("imported", "importé")}` : t("Imported", "Importé"));
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], ImportAddressbookForm.prototype, "dialogId", void 0);
@@ -1301,7 +1353,7 @@ __decorate([r()], ImportAddressbookForm.prototype, "error", void 0);
 __decorate([n()], ImportAddressbookForm.prototype, "user", void 0);
 __decorate([r()], ImportAddressbookForm.prototype, "file", void 0);
 __decorate([r()], ImportAddressbookForm.prototype, "busy", void 0);
-ImportAddressbookForm = __decorate([t("import-addressbook-form")], ImportAddressbookForm);
+ImportAddressbookForm = __decorate([t$1("import-addressbook-form")], ImportAddressbookForm);
 // lib/import-calendar-form.ts
 var ImportCalendarForm = class ImportCalendarForm extends i {
 	constructor(..._args) {
@@ -1329,7 +1381,7 @@ var ImportCalendarForm = class ImportCalendarForm extends i {
 		this.file = e.target.files?.[0] ?? null;
 		this.name = "";
 		if (this.file && this.file.size <= LIMIT_MB * 1e6) this.name = (await this.file.text()).match(/^X-WR-CALNAME[^:\r\n]*:(.*)$/m)?.[1].trim() ?? "";
-		if (this.tooLarge()) this.error = `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`;
+		if (this.tooLarge()) this.error = t(`${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`, `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace(".", ",")} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul agenda à la fois et importez chaque fichier.`);
 		this.requestUpdate();
 		await this.updateComplete;
 		const input = this.querySelector("input[name=name]");
@@ -1338,18 +1390,18 @@ var ImportCalendarForm = class ImportCalendarForm extends i {
 	render() {
 		return frame({
 			id: this.dialogId,
-			title: "Import a calendar",
-			submit: "Import",
+			title: t("Import a calendar", "Importer un agenda"),
+			submit: t("Import", "Importer"),
 			disabled: !this.file || this.tooLarge() || this.busy,
 			onSubmit: (e) => this.submit(e),
 			onClose: (e) => this.reset(e),
 			body: b`
         ${alertBox(this.error)}
-        <label class="file">${icon("file-up")}<span><strong>Choose an .ics file</strong><span class="help">Up to ${LIMIT_MB} MB</span>
+        <label class="file">${icon("file-up")}<span><strong>${t("Choose an .ics file", "Choisir un fichier .ics")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/calendar,.ics" @change=${(e) => this.choose(e)}></span></label>
-        ${textField("Name", "name", "", "Filled in from the file when it has one.")}
+        ${textField(t("Name", "Nom"), "name", "", t("Filled in from the file when it has one.", "Repris du fichier quand il en a un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon("info")}<span>This always makes a new calendar. It never changes one you already have.</span></p>`
+        <p class="note">${icon("info")}<span>${t("This always makes a new calendar. It never changes one you already have.", "Ceci crée toujours un nouvel agenda, sans jamais modifier ceux que vous avez déjà.")}</span></p>`
 		});
 	}
 	async submit(e) {
@@ -1377,7 +1429,7 @@ var ImportCalendarForm = class ImportCalendarForm extends i {
 			});
 			if (named.status >= 400) console.error("naming the import failed", named.status);
 		}
-		reloadWith(name ? `${name} imported` : "Imported");
+		reloadWith(name ? `${name} ${t("imported", "importé")}` : t("Imported", "Importé"));
 	}
 };
 __decorate([n({ attribute: "dialog-id" })], ImportCalendarForm.prototype, "dialogId", void 0);
@@ -1385,7 +1437,7 @@ __decorate([r()], ImportCalendarForm.prototype, "error", void 0);
 __decorate([n()], ImportCalendarForm.prototype, "user", void 0);
 __decorate([r()], ImportCalendarForm.prototype, "file", void 0);
 __decorate([r()], ImportCalendarForm.prototype, "busy", void 0);
-ImportCalendarForm = __decorate([t("import-calendar-form")], ImportCalendarForm);
+ImportCalendarForm = __decorate([t$1("import-calendar-form")], ImportCalendarForm);
 // lib/generate-app-token-form.ts
 var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 	constructor(..._args) {
@@ -1403,7 +1455,7 @@ var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 		const form = e.target;
 		this.name = field(form, "name");
 		if (!this.name) {
-			this.error = "Give it a name.";
+			this.error = t("Give it a name.", "Donnez-lui un nom.");
 			return;
 		}
 		const res = await fetch(`/frontend/user/${this.user}/app_token`, {
@@ -1422,38 +1474,38 @@ var GenerateAppTokenForm = class GenerateAppTokenForm extends i {
 	async copy(e, text) {
 		const button = e.currentTarget;
 		await navigator.clipboard.writeText(text);
-		button.querySelector("span").textContent = "Copied";
+		button.querySelector("span").textContent = t("Copied", "Copié");
 	}
 	secret(label, value) {
 		return b`<div class="field"><span class="field__label">${label}</span><div class="copy"><code>${value}</code>
-      <button class="btn btn--ghost" type="button" @click=${(e) => this.copy(e, value)}>${icon("copy")}<span>Copy</span></button></div></div>`;
+      <button class="btn btn--ghost" type="button" @click=${(e) => this.copy(e, value)}>${icon("copy")}<span>${t("Copy", "Copier")}</span></button></div></div>`;
 	}
 	render() {
 		return b`
       ${frame({
 			id: "new-token",
-			title: "New app token",
-			submit: "Create token",
+			title: t("New app token", "Nouveau jeton d'application"),
+			submit: t("Create token", "Créer le jeton"),
 			onSubmit: (e) => this.onSubmit(e),
 			onClose: (e) => {
 				e.target.querySelector("form")?.reset();
 				this.error = "";
 			},
-			body: b`${alertBox(this.error)}${textField("Device or app", "name", "", "So you can tell it apart later.", "Thunderbird on the laptop")}`
+			body: b`${alertBox(this.error)}${textField(t("Device or app", "Appareil ou application"), "name", "", t("So you can tell it apart later.", "Pour le reconnaître plus tard."), t("Thunderbird on the laptop", "Thunderbird sur le portable"))}`
 		})}
       <dialog class="dialog" id="token-secret" closedby="none" aria-labelledby="token-secret-title" @cancel=${(e) => e.preventDefault()}>
-        <div class="dialog__head"><h2 class="dialog__title" id="token-secret-title">Copy your token now</h2></div>
+        <div class="dialog__head"><h2 class="dialog__title" id="token-secret-title">${t("Copy your token now", "Copiez votre jeton maintenant")}</h2></div>
         <div class="dialog__body"><div class="form">
-          <p class="muted">You won't see the token for ${this.name} again. If you lose it, revoke it and make another.</p>
-          ${this.secret("App token", this.token)}
-          ${this.secret("User name", this.user)}
+          <p class="muted">${t(`You won't see the token for ${this.name} again. If you lose it, revoke it and make another.`, `Vous ne reverrez plus le jeton de ${this.name}. Si vous le perdez, révoquez-le et créez-en un autre.`)}</p>
+          ${this.secret(t("App token", "Jeton d'application"), this.token)}
+          ${this.secret(t("User name", "Nom d'utilisateur"), this.user)}
         </div></div>
-        <div class="dialog__actions"><button class="btn btn--primary" type="button" @click=${() => location.reload()}>I've copied it</button></div>
+        <div class="dialog__actions"><button class="btn btn--primary" type="button" @click=${() => location.reload()}>${t("I've copied it", "Je l'ai copié")}</button></div>
       </dialog>`;
 	}
 };
 __decorate([n()], GenerateAppTokenForm.prototype, "user", void 0);
 __decorate([r()], GenerateAppTokenForm.prototype, "token", void 0);
 __decorate([r()], GenerateAppTokenForm.prototype, "error", void 0);
-GenerateAppTokenForm = __decorate([t("generate-app-token-form")], GenerateAppTokenForm);
+GenerateAppTokenForm = __decorate([t$1("generate-app-token-form")], GenerateAppTokenForm);
 export { CreateAddressbookForm, CreateBirthdayCalendarForm, CreateCalendarForm, DeleteButton, EditAddressbookForm, EditCalendarForm, GenerateAppTokenForm, ImportAddressbookForm, ImportCalendarForm };

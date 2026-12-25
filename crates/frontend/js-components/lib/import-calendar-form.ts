@@ -1,7 +1,7 @@
 import { html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { alertBox, field, frame, icon, LIMIT_MB, ownerField, reason, reloadWith, textField } from "./penates.ts";
+import { alertBox, field, frame, icon, LIMIT_MB, ownerField, reason, reloadWith, textField, t } from "./penates.ts";
 
 @customElement("import-calendar-form")
 export class ImportCalendarForm extends LitElement {
@@ -40,7 +40,10 @@ export class ImportCalendarForm extends LitElement {
       this.name = (await this.file.text()).match(/^X-WR-CALNAME[^:\r\n]*:(.*)$/m)?.[1].trim() ?? ''
     }
     if (this.tooLarge()) {
-      this.error = `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`
+      this.error = t(
+        `${this.file.name} is ${(this.file.size / 1e6).toFixed(1)} MB, and Diarium takes files up to ${LIMIT_MB} MB. Export one calendar at a time and import each file.`,
+        `${this.file.name} fait ${(this.file.size / 1e6).toFixed(1).replace('.', ',')} Mo, et Diarium accepte les fichiers jusqu'à ${LIMIT_MB} Mo. Exportez un seul agenda à la fois et importez chaque fichier.`,
+      )
     }
     this.requestUpdate()
     await this.updateComplete
@@ -50,15 +53,15 @@ export class ImportCalendarForm extends LitElement {
 
   override render() {
     return frame({
-      id: this.dialogId, title: 'Import a calendar', submit: 'Import', disabled: !this.file || this.tooLarge() || this.busy,
+      id: this.dialogId, title: t("Import a calendar", "Importer un agenda"), submit: t("Import", "Importer"), disabled: !this.file || this.tooLarge() || this.busy,
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        <label class="file">${icon('file-up')}<span><strong>Choose an .ics file</strong><span class="help">Up to ${LIMIT_MB} MB</span>
+        <label class="file">${icon('file-up')}<span><strong>${t("Choose an .ics file", "Choisir un fichier .ics")}</strong><span class="help">${t(`Up to ${LIMIT_MB} MB`, `Jusqu'à ${LIMIT_MB} Mo`)}</span>
           <input type="file" accept="text/calendar,.ics" @change=${e => this.choose(e)}></span></label>
-        ${textField('Name', 'name', '', 'Filled in from the file when it has one.')}
+        ${textField(t("Name", "Nom"), 'name', '', t("Filled in from the file when it has one.", "Repris du fichier quand il en a un."))}
         ${ownerField(this.user)}
-        <p class="note">${icon('info')}<span>This always makes a new calendar. It never changes one you already have.</span></p>`,
+        <p class="note">${icon('info')}<span>${t("This always makes a new calendar. It never changes one you already have.", "Ceci crée toujours un nouvel agenda, sans jamais modifier ceux que vous avez déjà.")}</span></p>`,
     })
   }
 
@@ -87,7 +90,7 @@ export class ImportCalendarForm extends LitElement {
       })
       if (named.status >= 400) console.error('naming the import failed', named.status)
     }
-    reloadWith(name ? `${name} imported` : 'Imported')
+    reloadWith(name ? `${name} ${t("imported", "importé")}` : t("Imported", "Importé"))
   }
 }
 

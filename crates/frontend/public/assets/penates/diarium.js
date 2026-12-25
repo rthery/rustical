@@ -2,6 +2,7 @@
 "use strict";
 (() => {
   const TOAST = "diarium-toast";
+  const t = (en, fr) => (document.documentElement.lang.startsWith("fr") ? fr : en);
 
   function toast(text, undo) {
     const box = document.querySelector(".toasts");
@@ -16,7 +17,7 @@
       const button = document.createElement("button");
       button.type = "button";
       button.className = "btn";
-      button.textContent = "Undo";
+      button.textContent = t("Undo", "Annuler");
       button.addEventListener("click", async () => {
         const res = await send(undo, { method: "POST", redirect: "manual" });
         if (res) location.reload();
@@ -26,7 +27,7 @@
     const close = document.createElement("button");
     close.type = "button";
     close.className = "icon-btn toast__close";
-    close.setAttribute("aria-label", "Dismiss");
+    close.setAttribute("aria-label", t("Dismiss", "Fermer"));
     close.textContent = "×";
     item.append(close);
     box.append(item);
@@ -38,9 +39,9 @@
     try {
       const res = await fetch(url, init);
       if (res.ok || res.type === "opaqueredirect") return res;
-      toast("That didn't work. Reload the page and try again.");
+      toast(t("That didn't work. Reload the page and try again.", "Cela n'a pas fonctionné. Rechargez la page et réessayez."));
     } catch {
-      toast("Diarium can't be reached. Check the network and try again.");
+      toast(t("Diarium can't be reached. Check the network and try again.", "Diarium est injoignable. Vérifiez le réseau et réessayez."));
     }
     return null;
   }
@@ -63,10 +64,10 @@
     } else if (button.hasAttribute("data-copy")) {
       const label = button.querySelector("span") || button;
       await navigator.clipboard.writeText(button.parentElement.querySelector("code").textContent);
-      label.textContent = "Copied";
+      label.textContent = t("Copied", "Copié");
     } else if (trash) {
       if (!(await remove(trash, false))) return;
-      later(`${button.dataset.name} moved to trash`, button.dataset.restore);
+      later(`${button.dataset.name} ${t("moved to trash", "mis à la corbeille")}`, button.dataset.restore);
       if (button.dataset.then) location.assign(button.dataset.then);
       else location.reload();
     } else if (destroy) {
@@ -75,7 +76,7 @@
         button.disabled = false;
         return;
       }
-      later(`${button.dataset.name} deleted`);
+      later(`${button.dataset.name} ${t("deleted", "supprimé")}`);
       location.reload();
     }
   });

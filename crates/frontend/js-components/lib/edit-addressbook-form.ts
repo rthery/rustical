@@ -1,7 +1,7 @@
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { alertBox, field, frame, reason, reloadWith, textField } from "./penates.ts";
+import { alertBox, field, frame, reason, reloadWith, textField, t } from "./penates.ts";
 
 @customElement("edit-addressbook-form")
 export class EditAddressbookForm extends LitElement {
@@ -29,12 +29,12 @@ export class EditAddressbookForm extends LitElement {
 
   override render() {
     return frame({
-      id: this.dialogId, title: 'Edit address book', submit: 'Save',
+      id: this.dialogId, title: t("Edit address book", "Modifier le carnet d'adresses"), submit: t("Save", "Enregistrer"),
       onSubmit: e => this.submit(e), onClose: e => this.reset(e),
       body: html`
         ${alertBox(this.error)}
-        ${textField('Name', 'name', this.displayname)}
-        ${textField('Description (optional)', 'description', this.description)}`,
+        ${textField(t("Name", "Nom"), 'name', this.displayname)}
+        ${textField(t("Description (optional)", "Description (facultative)"), 'description', this.description)}`,
     })
   }
 
@@ -44,7 +44,7 @@ export class EditAddressbookForm extends LitElement {
     this.displayname = field(form, 'name')
     this.description = field(form, 'description')
     if (!this.displayname) {
-      this.error = 'Give it a name.'
+      this.error = t("Give it a name.", "Donnez-lui un nom.")
       return
     }
     let response = await fetch(`/carddav/principal/${this.principal}/${this.addr_id}`, {
@@ -74,7 +74,7 @@ export class EditAddressbookForm extends LitElement {
       this.error = await reason(response)
       return
     }
-    reloadWith('Saved')
+    reloadWith(t("Saved", "Enregistré"))
   }
 }
 
