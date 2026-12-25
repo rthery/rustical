@@ -2824,7 +2824,10 @@ impl Ctx {
     /// Stores an event of `fields` in `owner`'s calendar.
     async fn event(&self, owner: &str, cal: &str, uid: &str, fields: &str) {
         let ics = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n\
+             BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+             RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+             END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
              DTSTAMP:20260101T000000Z\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         let object = CalendarObject::from_ics(ics).unwrap();
@@ -2888,6 +2891,88 @@ async fn a_search_finds_what_the_member_may_read() {
         .await
         .unwrap();
     assert_eq!(ctx.found(2, "harbour").await, ["Harbour friend of bob"]);
+    ctx.addr_store
+        .delete_addressbook("cyd", "people", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(3, "harbour").await, ["Harbour cyd"]);
+    AddressbookWriteStore::delete_object(&*ctx.addr_store, "bob", "people", "c", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(2, "harbour").await, [""; 0]);
+    // Ann leaves the group, whose calendar is then deleted.
+    assert_eq!(ctx.found(1, "harbour cyd").await, ["Harbour cyd"]);
+    ctx.principals
+        .remove_membership("ann", "cyd")
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(1, "harbour").await, theirs("ann"));
+    ctx.cal_store
+        .delete_calendar("cyd", "home", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(3, "harbour").await, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_is_shown_in_the_zone_it_was_written_in() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.calendar("ann", "tokyo", Some("Asia/Tokyo")).await;
+    let (date, shown) = day(30);
+    for (cal, uid, start) in [
+        ("home", "paris", format!(";TZID=Europe/Paris:{date}T190000")),
+        ("home", "floating", format!(":{date}T190000")),
+        ("home", "zulu", format!(":{date}T190000Z")),
+        ("tokyo", "abroad", format!(":{date}T030000Z")),
+    ] {
+        let fields = format!("DTSTART{start}\r\nSUMMARY:Call {uid}");
+        ctx.event("ann", cal, uid, &fields).await;
+    }
+    for (uid, time) in [
+        ("paris", "19:00 · ann home"),
+        ("floating", "19:00 · ann home"),
+        ("zulu", "19:00 UTC · ann home"),
+        ("abroad", "12:00 · ann tokyo"),
+    ] {
+        let hit = ctx.search(1, uid).await.remove(0);
+        assert_eq!(hit.detail, format!("{shown} {time}"), "{uid}");
+    }
+}
+
+/// As many as are parsed at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn series_that_ended_do_not_hide_the_next_event() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    let object = |uid: &str, fields: &str| {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTAMP:20260101T000000Z\r\nSUMMARY:Yoga {uid}\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        (uid.to_owned(), CalendarObject::from_ics(ics).unwrap())
+    };
+    let ended = |i: usize| {
+        let end = if i.is_multiple_of(2) {
+            "COUNT=3".into()
+        } else {
+            format!("UNTIL={}", day(-80).0)
+        };
+        let start = day(-100).0;
+        object(
+            &format!("old{i}"),
+            &format!("DTSTART;VALUE=DATE:{start}\r\nRRULE:FREQ=WEEKLY;{end}"),
+        )
+    };
+    let mut all: Vec<_> = (0..210).map(ended).collect();
+    all.push(object("next", &format!("DTSTART;VALUE=DATE:{}", day(9).0)));
+    ctx.cal_store
+        .put_objects("ann", "home", all, false)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(1, "yoga").await[0], "Yoga next");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2997,10 +3082,8 @@ async fn only_what_was_written_in_an_event_or_a_contact_is_searched() {
     ] {
         assert!(ctx.search(1, query).await.is_empty(), "{query}");
     }
-    assert!(
-        ctx.search(1, &"a ".repeat(100)).await.is_empty(),
-        "too many words"
-    );
+    let many = format!("{}nowhere", "zoe ".repeat(10));
+    assert_eq!(ctx.search(1, &many).await.len(), 1, "the first words count");
 }
 
 #[tokio::test(flavor = "multi_thread")]
