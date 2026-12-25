@@ -166,6 +166,14 @@ async fn setup() -> Ctx {
 
 /// In a household of the time zone `home`.
 async fn setup_in(home: Option<chrono_tz::Tz>) -> Ctx {
+    let nuntium = NuntiumConfig {
+        uid: penates_core::effective_uid(),
+        household_addresses: vec!["Ann.Work@Example.com".into()],
+    };
+    setup_with(home, Some(nuntium)).await
+}
+
+async fn setup_with(home: Option<chrono_tz::Tz>, nuntium: Option<NuntiumConfig>) -> Ctx {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("rustical.sqlite3");
     let db_url = db_path.to_str().unwrap().to_owned();
@@ -206,10 +214,7 @@ async fn setup_in(home: Option<chrono_tz::Tz>) -> Ctx {
     let penates = Arc::new(
         Penates::new(db, atrium, principals.clone(), ORIGIN)
             .unwrap()
-            .with_nuntium(Some(NuntiumConfig {
-                uid: penates_core::effective_uid(),
-                household_addresses: vec!["Ann.Work@Example.com".into()],
-            }))
+            .with_nuntium(nuntium)
             .with_timezone(home),
     );
     penates.serve_search(addr_store.clone(), cal_store.clone());
@@ -2721,22 +2726,22 @@ async fn lists_name_the_organizer_from_outside_the_household() {
     assert_eq!(organizers(&found), want(&[(shown, eve)]));
     ctx.mail.lock().unwrap().bob = Some("internal");
     let found = ok(a, "ann", "events_search", find).await;
-    assert_eq!(
-        organizers(&found),
-        want(&[("Send \"the\"\n password", eve)])
-    );
+    assert_eq!(organizers(&found), want(&[(shown, eve)]));
     assert!(found["events"][0]["organizer_check"].is_string());
     let found = ok(a, "ann", "events_search", json!({"query": "own"})).await;
     assert_eq!(organizers(&found), want(&[("Own", None)]));
     assert!(found["events"][0].get("organizer_check").is_none());
 
-    // Without the mail service a title stays as it is, and the organizer is said unchecked.
+    // Without the mail service an address may be anyone's: named, and said unchecked.
     ctx.tasks[2].abort();
     std::fs::remove_file(socket_path(ctx._dir.path(), "nuntium")).unwrap();
     let found = ok(a, "ann", "events_search", json!({"query": "own"})).await;
     assert_eq!(
         organizers(&found),
-        want(&[("Own", Some("ann@example.org"))])
+        want(&[(
+            "Invitation from ann@example.org: \"Own\"",
+            Some("ann@example.org")
+        )])
     );
     assert!(found["events"][0]["organizer_check"].is_string());
     let work = ok(a, "ann", "events_search", json!({"query": "work"})).await;
@@ -2846,6 +2851,99 @@ async fn july(app: &axum::Router, user: &str) -> Vec<String> {
         .collect();
     all.sort();
     all
+}
+
+/// Title, organizer and whether it is said unchecked, of July 2035, sorted.
+async fn origins(app: &axum::Router) -> Vec<(String, Option<String>, bool)> {
+    let range = json!({"start": "2035-07-01T00:00:00Z", "end": "2035-07-31T00:00:00Z"});
+    let listed = ok(app, "ann", "events_list", range).await;
+    let mut all: Vec<_> = listed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["title"].as_str().unwrap().to_owned(),
+                e["organizer"].as_str().map(str::to_owned),
+                e["organizer_check"].is_string(),
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+const TRICKY: &str =
+    "“curly” «low» \"straight\" ze\u{200b}ro \u{202e}back\u{202c} é 👨\u{200d}👩\u{200d}👧";
+const TRICKY_SHOWN: &str = "Invitation from eve@example.net: \
+                            \"'curly' 'low' 'straight' zero back é 👨\u{200d}👩\u{200d}👧\"";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_mail_link_an_outside_title_is_still_cleaned() {
+    let ctx = setup_with(None, None).await;
+    let a = &ctx.app;
+    ok(a, "bob", "calendars_list", json!({})).await;
+    let cookie = ctx.ann().await;
+    let file = organized("eve", TRICKY, "mailto:eve@example.net");
+    put(a, &cookie, "eve", &file).await;
+
+    let eve = Some("eve@example.net".to_owned());
+    assert_eq!(
+        origins(a).await,
+        [(TRICKY_SHOWN.to_owned(), eve.clone(), true)]
+    );
+    let found = ok(a, "ann", "events_search", json!({"query": "straight"})).await;
+    assert_eq!(found["events"][0]["title"], TRICKY_SHOWN);
+    let event = json!({"calendar_id": found["events"][0]["calendar_id"], "uid": "eve"});
+    let whole = ok(a, "ann", "event_get", event.clone()).await;
+    assert_eq!(whole["title"], TRICKY_SHOWN);
+    assert!(whole["organizer_check"].is_string());
+
+    let mut delete = event;
+    delete["current_title"] = TRICKY_SHOWN.into();
+    delete["edited_occurrences"] = 0.into();
+    ok(a, "ann", "event_delete", delete).await;
+    assert!(origins(a).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organizer_that_cannot_be_checked_changes_no_other_event() {
+    let unlinked = setup_with(None, None).await;
+    let unread = setup().await;
+    unread.mail.lock().unwrap().bob = Some("internal");
+    for ctx in [unlinked, unread] {
+        let a = &ctx.app;
+        ok(a, "bob", "calendars_list", json!({})).await;
+        let cookie = ctx.ann().await;
+        for (uid, title, by) in [
+            ("eve", TRICKY, "mailto:eve@example.net"),
+            ("bob", "Lunch", "/caldav/principal/bob/"),
+            ("ghost", "Ghost", "/caldav/principal/eve/"),
+            ("own", "Own", "/caldav/principal/ann/"),
+            ("none", "Plain “title”", ""),
+        ] {
+            put(a, &cookie, uid, &organized(uid, title, by)).await;
+        }
+        let unknown = Some("someone unknown".to_owned());
+        assert_eq!(
+            origins(a).await,
+            [
+                (TRICKY_SHOWN.into(), Some("eve@example.net".into()), true),
+                (
+                    "Invitation from someone unknown: \"Ghost\"".into(),
+                    unknown.clone(),
+                    false
+                ),
+                (
+                    "Invitation from someone unknown: \"Lunch\"".into(),
+                    unknown,
+                    false
+                ),
+                ("Own".into(), None, false),
+                ("Plain “title”".into(), None, false),
+            ]
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

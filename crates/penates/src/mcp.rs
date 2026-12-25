@@ -1202,7 +1202,7 @@ fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) 
 }
 
 /// Says in the title of `event`, in a calendar of `owner`, who outside the household it is
-/// from, cleans its other texts, and returns them.
+/// from, or who may be when that cannot be checked, cleans its other texts, and returns them.
 fn attribute(
     event: &mut Value,
     owner: &str,
@@ -1212,13 +1212,15 @@ fn attribute(
 ) -> Option<String> {
     let doubted = unverified.is_some();
     let who = unverified.or_else(|| organizers.into_iter().find(|o| !household.holds(o, owner)))?;
+    let unsure = !doubted && household.unsure(&who);
     let mut who = invitations::shown(&who).to_owned();
     if doubted {
         who.push_str(" (sender not verified)");
     }
-    if !(household.complete || doubted) {
+    if unsure {
         event["organizer_check"] = UNCHECKED.into();
-    } else if let Some(title) = event["title"].as_str() {
+    }
+    if let Some(title) = event["title"].as_str() {
         event["title"] = Value::String(attributed(&who, title));
     }
     if let Some(place) = event["location"].as_str() {

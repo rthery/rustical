@@ -595,8 +595,8 @@ pub(super) struct Household {
     found: HashSet<String>,
     /// Organizers named by their address on this server, and whose calendars they can open.
     members: HashMap<String, Principal>,
-    /// Every mailbox was read: who is not a member is from outside.
-    pub(super) complete: bool,
+    /// Organizers that could not be checked: a mailbox or a member could not be read.
+    unread: HashSet<String>,
 }
 
 impl Household {
@@ -604,6 +604,11 @@ impl Household {
     /// member who never sees that calendar.
     pub(super) fn holds(&self, who: &str, owner: &str) -> bool {
         self.found.contains(who) || self.members.get(who).is_some_and(|m| m.is_principal(owner))
+    }
+
+    /// Whether `who`, not held, may still be a member.
+    pub(super) fn unsure(&self, who: &str) -> bool {
+        self.unread.contains(who)
     }
 }
 
@@ -1067,42 +1072,50 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let origin = self.penates.public_origin.as_str();
         let paths: Vec<(&str, &str)> = named
             .iter()
+            .filter(|who| !found.contains(**who))
             .filter_map(|who| Some((*who, principal_name(who, origin)?)))
             .collect();
-        // No mailbox tells more about a path.
-        let settled = found.len() + paths.len();
-        if found.len() == named.len() {
+        let mut unread: HashSet<String> = named
+            .iter()
+            .filter(|who| !found.contains(**who))
+            .map(|who| (*who).to_owned())
+            .collect();
+        if unread.is_empty() {
             return Household {
                 found,
                 members,
-                complete: true,
+                unread,
             };
         }
         let ask = async {
-            let mut complete = true;
-            let mut users = self.penates.users().await.unwrap_or_else(|e| {
-                tracing::error!(error = %e, "cannot read the household's members");
-                complete = false;
-                Vec::new()
-            });
+            let mut users = match self.penates.users().await {
+                Ok(users) => users,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read the household's members");
+                    return;
+                }
+            };
+            // No mailbox tells more about a path.
+            let mut left = unread.len() - paths.len();
             for (who, name) in &paths {
-                let Some((_, name)) = users.iter().find(|(_, n)| n.eq_ignore_ascii_case(name))
-                else {
-                    continue;
-                };
-                match self.penates.auth_provider.get_principal(name).await {
-                    Ok(Some(member)) => {
-                        members.insert((*who).to_owned(), member);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!(error = %e, "cannot read a member's calendars");
-                        complete = false;
+                if let Some((_, name)) = users.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)) {
+                    match self.penates.auth_provider.get_principal(name).await {
+                        Ok(Some(member)) => {
+                            members.insert((*who).to_owned(), member);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::error!(error = %e, "cannot read a member's calendars");
+                            continue;
+                        }
                     }
                 }
+                unread.remove(*who);
             }
-            let known = complete;
-            let mut left = named.len().saturating_sub(settled);
+            if self.penates.nuntium_uid.is_none() {
+                return;
+            }
+            let mut complete = true;
             users.sort_by_key(|(id, _)| *id != caller);
             for (user, _) in users {
                 if left == 0 {
@@ -1114,9 +1127,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 {
                     Ok(address) => {
                         if let Some(address) = plain_address(&address)
-                            && named.contains(address.as_str())
-                            && found.insert(address)
+                            && unread.remove(&address)
                         {
+                            found.insert(address);
                             left -= 1;
                         }
                     }
@@ -1128,18 +1141,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     }
                 }
             }
-            known && (complete || left == 0)
+            if complete {
+                unread.retain(|who| paths.iter().any(|(path, _)| path == who));
+            }
         };
-        let complete = tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask)
-            .await
-            .unwrap_or_else(|_| {
-                tracing::warn!("the household's addresses took too long");
-                false
-            });
+        if tokio::time::timeout(HOUSEHOLD_TIMEOUT, ask).await.is_err() {
+            tracing::warn!("the household's addresses took too long");
+        }
         Household {
             found,
             members,
-            complete,
+            unread,
         }
     }
 
