@@ -1018,9 +1018,18 @@ fn attributed_words(shown: &str) -> Option<&str> {
 
 /// One line that cannot close the quotes around it, nor hide or reorder text.
 fn quotable(title: &str) -> String {
-    let mut out = String::with_capacity(title.len().min(4 * MAX_TITLE));
+    let end = title
+        .char_indices()
+        .nth(MAX_TITLE)
+        .map_or(title.len(), |(i, _)| i);
+    clean(&title[..end], ' ')
+}
+
+/// `text` with nothing hidden, no double quote, and `line_break` for each line break.
+fn clean(text: &str, line_break: char) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut last = ' ';
-    let mut chars = title.chars().take(MAX_TITLE).peekable();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let c = match c {
             '\u{200d}'
@@ -1034,7 +1043,7 @@ fn quotable(title: &str) -> String {
             '\u{fe0f}' if chars.peek() == Some(&'\u{20e3}') => c,
             c if is_invisible(c) => continue,
             c if is_double_quote(c) => '\'',
-            '\u{2028}' | '\u{2029}' => ' ',
+            '\n' | '\u{2028}' | '\u{2029}' => line_break,
             c if c.is_control() => ' ',
             c => c,
         };
@@ -1192,7 +1201,8 @@ fn origin(occ: &IcalEvent, master: &IcalEvent) -> (Vec<String>, Option<String>) 
     (organizers, unverified)
 }
 
-/// Says in the title of `event`, in a calendar of `owner`, who outside the household it is from, cleans its place, and returns them.
+/// Says in the title of `event`, in a calendar of `owner`, who outside the household it is
+/// from, cleans its other texts, and returns them.
 fn attribute(
     event: &mut Value,
     owner: &str,
@@ -1213,6 +1223,9 @@ fn attribute(
     }
     if let Some(place) = event["location"].as_str() {
         event["location"] = quotable(place).trim().into();
+    }
+    if let Some(text) = event["description"].as_str() {
+        event["description"] = clean(text, '\n').trim().into();
     }
     Some(who)
 }
@@ -2056,16 +2069,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let uid = id_arg(&a.uid, "uid")?;
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
-        let (_, object) = self.find_event(&cal, uid).await?;
-        let CalendarInnerData::Event(master, overrides) = object.get_inner().get_inner() else {
-            return Err(ToolError::NotFound);
-        };
-        let mut out = event_detail(&cal, master, overrides.len());
-        let (organizers, unverified) = origin(master, master);
-        let named = organizers.iter().map(String::as_str).collect();
-        let household = self.household_among(caller.user.id, &named).await;
-        attribute(&mut out, &cal.principal, organizers, unverified, &household);
-        Ok(ToolOutput::json(out))
+        self.event_result(caller, &cal, uid).await
     }
 
     async fn events_search(
@@ -2308,15 +2312,25 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .await
             .map_err(store_err)?;
         tracing::info!(user = caller.user.id, calendar = %calendar_id(&cal), "event created over MCP");
-        self.event_result(&cal, &uid).await
+        self.event_result(caller, &cal, &uid).await
     }
 
-    async fn event_result(&self, cal: &Calendar, uid: &str) -> Result<ToolOutput, ToolError> {
+    async fn event_result(
+        &self,
+        caller: &McpCaller,
+        cal: &Calendar,
+        uid: &str,
+    ) -> Result<ToolOutput, ToolError> {
         let (_, object) = self.find_event(cal, uid).await?;
         let CalendarInnerData::Event(master, overrides) = object.get_inner().get_inner() else {
             return Err(ToolError::NotFound);
         };
-        Ok(ToolOutput::json(event_detail(cal, master, overrides.len())))
+        let mut out = event_detail(cal, master, overrides.len());
+        let (organizers, unverified) = origin(master, master);
+        let named = organizers.iter().map(String::as_str).collect();
+        let household = self.household_among(caller.user.id, &named).await;
+        attribute(&mut out, &cal.principal, organizers, unverified, &household);
+        Ok(ToolOutput::json(out))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2499,7 +2513,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .await
             .map_err(store_err)?;
         tracing::info!(user = caller.user.id, calendar = %calendar_id(&cal), "event updated over MCP");
-        self.event_result(&cal, uid).await
+        self.event_result(caller, &cal, uid).await
     }
 
     async fn event_delete(

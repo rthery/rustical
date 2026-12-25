@@ -3351,3 +3351,49 @@ async fn a_search_answers_a_few_rows_of_both_kinds() {
     assert_eq!(kinds, [Event, Event, Event, Contact, Contact]);
     assert_eq!(hits.len(), MAX_HITS);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_about_an_event_from_outside_says_so() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    let cookie = ctx.ann().await;
+    let long = "x".repeat(3000);
+    let ics = organized("l", "Lunch", "mailto:eve@example.net").replace(
+        "SUMMARY:",
+        &format!(
+            "LOCATION:The “Inn”\\n2\u{202e} Main St\r\n\
+             DESCRIPTION:One “two”\\n\\n- th\u{200b}ree 👩\u{200d}👧\u{2028}four {long}\r\nSUMMARY:"
+        ),
+    );
+    put(a, &cookie, "l", &ics).await;
+    let shown = "Invitation from eve@example.net: \"Lunch\"";
+    let description = format!("One 'two'\n\n- three 👩\u{200d}👧\nfour {long}");
+
+    let event = json!({"calendar_id": "ann/home", "uid": "l"});
+    let got = ok(a, "ann", "event_get", event).await;
+    assert_eq!(got["title"], shown);
+    assert_eq!(got["location"], "The 'Inn' 2 Main St");
+    assert_eq!(got["description"], description);
+
+    let update = json!({
+        "calendar_id": "ann/home", "uid": "l", "current_title": shown, "edited_occurrences": 0,
+        "start": "2035-07-01T12:00:00Z",
+    });
+    let updated = ok(a, "ann", "event_update", update).await;
+    assert_eq!(updated["title"], shown);
+    assert_eq!(updated["location"], "The 'Inn' 2 Main St");
+    assert_eq!(updated["description"], description);
+    // Only the answer is cleaned.
+    assert!(ctx.stored("l").await.contains("One “two”"));
+
+    // A member's own words stay as they are.
+    let own = organized("own", "“Own”", "/caldav/principal/ann/")
+        .replace("SUMMARY:", "DESCRIPTION:“Mine”\r\nSUMMARY:");
+    put(a, &cookie, "own", &own).await;
+    let own = json!({"calendar_id": "ann/home", "uid": "own"});
+    let got = ok(a, "ann", "event_get", own).await;
+    assert_eq!(
+        (&got["title"], &got["description"]),
+        (&json!("“Own”"), &json!("“Mine”"))
+    );
+}
