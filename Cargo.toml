@@ -44,8 +44,9 @@ rustical_xml = { path = "./crates/xml/" }
 rustical_oidc = { path = "./crates/oidc/" }
 rustical_ical = { path = "./crates/ical/" }
 rustical_penates = { path = "./crates/penates/" }
-penates-core = { git = "ssh://git@github.com/rthery/penates.git", rev = "3712c3f4bb41e3f2de6475dd8c0900154791e5bc" }
-penates-ui = { git = "ssh://git@github.com/rthery/penates.git", rev = "3712c3f4bb41e3f2de6475dd8c0900154791e5bc" }
+rusqlite = { version = "0.43", default-features = false }
+penates-core = { git = "ssh://git@github.com/rthery/penates.git", rev = "4181f6846ecb119b602e50014b0fc68cb452884e" }
+penates-ui = { git = "ssh://git@github.com/rthery/penates.git", rev = "4181f6846ecb119b602e50014b0fc68cb452884e" }
 maud = { version = "0.28", default-features = false, features = ["axum"] }
 
 base64ct = "1.8"

@@ -152,6 +152,10 @@ pub async fn cmd_serve(
         get_data_stores(!args.no_migrations, &config.data_store).await?;
     let penates = start_penates(&config, principal_store.clone()).await?;
 
+    if let Some((penates, _)) = &penates {
+        penates.serve_search(addr_store.clone(), cal_store.clone());
+    }
+
     // Clients choose the URLs, and could aim at services of this machine: in Penates mode
     // push needs a list of allowed servers.
     let dav_push = config.dav_push.enabled

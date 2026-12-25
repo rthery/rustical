@@ -2,23 +2,24 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
 use http::{Method, StatusCode, header};
 use penates_core::auth::{
-    AtriumConfig, AtriumRequest, Grant, Reply, Role, TokenInfo, User, UserState, bind_socket,
-    read_message, socket_path, write_message,
+    self, AtriumConfig, AtriumRequest, Grant, Push, Reply, Role, TokenInfo, User, UserState,
+    bind_socket, read_message, socket_path, write_message,
 };
 use penates_core::http::FromProxy;
+use penates_core::search::{Ask, Hit, Hits, Kind, MAX_HITS};
 use rustical::app::make_app;
 use rustical::config::{DataStoreConfig, NextcloudLoginConfig, SqliteDataStoreConfig};
 use rustical::get_data_stores;
 use rustical_caldav::CalDavConfig;
 use rustical_frontend::FrontendConfig;
-use rustical_ical::CalendarObjectType;
+use rustical_ical::{AddressObject, CalendarObject, CalendarObjectType};
 use rustical_penates::{NuntiumConfig, Penates};
 use rustical_store::auth::AuthenticationProvider;
 use rustical_store::{
@@ -211,6 +212,7 @@ async fn setup_in(home: Option<chrono_tz::Tz>) -> Ctx {
             }))
             .with_timezone(home),
     );
+    penates.serve_search(addr_store.clone(), cal_store.clone());
     let push = penates.sessions().start().await.unwrap();
     let mcp = penates
         .mcp_server(addr_store.clone(), cal_store.clone())
@@ -3040,4 +3042,312 @@ async fn a_title_from_outside_hides_nothing() {
         ok(a, "ann", "event_update", update).await;
         ok(a, "ann", "event_delete", named(&shown)).await;
     }
+}
+
+impl Ctx {
+    async fn search(&self, user_id: i64, query: &str) -> Vec<Hit> {
+        let push = Push::Search(Ask {
+            user_id,
+            query: query.into(),
+            lang: "en".into(),
+        });
+        let path = socket_path(self._dir.path(), "diarium");
+        let reply = auth::call::<_, Reply<Hits>>(&path, penates_core::effective_uid(), &push);
+        match reply.await.unwrap() {
+            Reply::Ok(found) => {
+                assert_eq!(found.more, "");
+                assert!(found.hits.iter().all(|h| h.path.is_empty()));
+                found.hits
+            }
+            Reply::Error(e) => panic!("{e}"),
+        }
+    }
+
+    async fn found(&self, user_id: i64, query: &str) -> Vec<String> {
+        let hits = self.search(user_id, query).await;
+        hits.into_iter().map(|h| h.title).collect()
+    }
+
+    /// Stores an event of `fields` in `owner`'s calendar.
+    async fn event(&self, owner: &str, cal: &str, uid: &str, fields: &str) {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n\
+             BEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n\
+             RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+             END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTAMP:20260101T000000Z\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let object = CalendarObject::from_ics(ics).unwrap();
+        self.cal_store
+            .put_object(owner, cal, uid, object, false)
+            .await
+            .unwrap();
+    }
+
+    async fn contact(&self, owner: &str, book: &str, uid: &str, fields: &str) {
+        let vcf = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\n{fields}\r\nEND:VCARD\r\n");
+        let object = AddressObject::from_vcf(vcf).unwrap();
+        AddressbookWriteStore::put_object(&*self.addr_store, owner, book, uid, object, false)
+            .await
+            .unwrap();
+    }
+}
+
+/// `days` from today as `YYYYMMDD` and as shown.
+fn day(days: i64) -> (String, String) {
+    static TODAY: LazyLock<chrono::NaiveDate> = LazyLock::new(|| chrono::Utc::now().date_naive());
+    let day = *TODAY + chrono::TimeDelta::days(days);
+    (day.format("%Y%m%d").to_string(), day.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_finds_what_the_member_may_read() {
+    let ctx = setup().await;
+    for token in ["ann", "bob", "cyd"] {
+        ok(&ctx.app, token, "calendars_list", json!({})).await;
+    }
+    ctx.principals.add_membership("ann", "cyd").await.unwrap();
+    for owner in ["ann", "bob", "cyd"] {
+        ctx.calendar(owner, "home", None).await;
+        ctx.addressbook(owner, "people").await;
+        let (date, _) = day(3);
+        let event = format!("DTSTART:{date}T100000Z\r\nSUMMARY:Harbour {owner}");
+        ctx.event(owner, "home", "e", &event).await;
+        ctx.contact(
+            owner,
+            "people",
+            "c",
+            &format!("FN:Harbour friend of {owner}"),
+        )
+        .await;
+    }
+    let mut ann = ctx.found(1, "harbour").await;
+    ann.sort_unstable();
+    let theirs = |who: &str| [format!("Harbour {who}"), format!("Harbour friend of {who}")];
+    let mut both = [theirs("ann"), theirs("cyd")].concat();
+    both.sort_unstable();
+    assert_eq!(ann, both, "her own and the group's");
+    assert_eq!(ctx.found(2, "harbour").await, theirs("bob"));
+    assert_eq!(ctx.found(3, "harbour").await, theirs("cyd"));
+    for stranger in [0, -1, 4, i64::MAX] {
+        assert!(ctx.search(stranger, "harbour").await.is_empty());
+    }
+    // In the trash.
+    ctx.cal_store
+        .delete_object("bob", "home", "e", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(2, "harbour").await, ["Harbour friend of bob"]);
+    ctx.addr_store
+        .delete_addressbook("cyd", "people", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(3, "harbour").await, ["Harbour cyd"]);
+    AddressbookWriteStore::delete_object(&*ctx.addr_store, "bob", "people", "c", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(2, "harbour").await, [""; 0]);
+    // Ann leaves the group, whose calendar is then deleted.
+    assert_eq!(ctx.found(1, "harbour cyd").await, ["Harbour cyd"]);
+    ctx.principals
+        .remove_membership("ann", "cyd")
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(1, "harbour").await, theirs("ann"));
+    ctx.cal_store
+        .delete_calendar("cyd", "home", true)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(3, "harbour").await, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_is_shown_in_the_zone_it_was_written_in() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.calendar("ann", "tokyo", Some("Asia/Tokyo")).await;
+    let (date, shown) = day(30);
+    for (cal, uid, start) in [
+        ("home", "paris", format!(";TZID=Europe/Paris:{date}T190000")),
+        ("home", "floating", format!(":{date}T190000")),
+        ("home", "zulu", format!(":{date}T190000Z")),
+        ("tokyo", "abroad", format!(":{date}T030000Z")),
+    ] {
+        let fields = format!("DTSTART{start}\r\nSUMMARY:Call {uid}");
+        ctx.event("ann", cal, uid, &fields).await;
+    }
+    for (uid, time) in [
+        ("paris", "19:00 · ann home"),
+        ("floating", "19:00 · ann home"),
+        ("zulu", "19:00 UTC · ann home"),
+        ("abroad", "12:00 · ann tokyo"),
+    ] {
+        let hit = ctx.search(1, uid).await.remove(0);
+        assert_eq!(hit.detail, format!("{shown} {time}"), "{uid}");
+    }
+}
+
+/// As many as are parsed at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn series_that_ended_do_not_hide_the_next_event() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    let object = |uid: &str, fields: &str| {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTAMP:20260101T000000Z\r\nSUMMARY:Yoga {uid}\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        (uid.to_owned(), CalendarObject::from_ics(ics).unwrap())
+    };
+    let ended = |i: usize| {
+        let end = if i.is_multiple_of(2) {
+            "COUNT=3".into()
+        } else {
+            format!("UNTIL={}", day(-80).0)
+        };
+        let start = day(-100).0;
+        object(
+            &format!("old{i}"),
+            &format!("DTSTART;VALUE=DATE:{start}\r\nRRULE:FREQ=WEEKLY;{end}"),
+        )
+    };
+    let mut all: Vec<_> = (0..210).map(ended).collect();
+    all.push(object("next", &format!("DTSTART;VALUE=DATE:{}", day(9).0)));
+    ctx.cal_store
+        .put_objects("ann", "home", all, false)
+        .await
+        .unwrap();
+    assert_eq!(ctx.found(1, "yoga").await[0], "Yoga next");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_events_come_first() {
+    let ctx = setup_in(Some(chrono_tz::Europe::Paris)).await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    let at = |days: i64, more: &str| format!("DTSTART;VALUE=DATE:{}\r\n{more}", day(days).0);
+    let event = |uid: &'static str, fields: String| {
+        let ctx = &ctx;
+        async move { ctx.event("ann", "home", uid, &fields).await }
+    };
+    event("old", at(-900, "SUMMARY:Dentist old")).await;
+    event("past", at(-20, "SUMMARY:Dentist past")).await;
+    event("far", at(40, "SUMMARY:Dentist far")).await;
+    event("off", at(1, "STATUS:CANCELLED\r\nSUMMARY:Dentist off")).await;
+    event(
+        "weekly",
+        at(-698, "RRULE:FREQ=WEEKLY\r\nSUMMARY:Dentist weekly"),
+    )
+    .await;
+    let ended = "RRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY:Dentist ended";
+    event("ended", at(-100, ended)).await;
+    let hits = ctx.search(1, "DENTIST").await;
+    let shown: Vec<(&str, &str)> = hits.iter().map(|h| (&*h.title, &*h.detail)).collect();
+    let detail = |days| format!("{} · ann home", day(days).1);
+    let next = detail(2);
+    assert_eq!(
+        shown,
+        [
+            ("Dentist weekly", next.as_str()),
+            ("Dentist far", detail(40).as_str()),
+            ("Dentist past", detail(-20).as_str()),
+            ("Dentist ended", detail(-98).as_str()),
+            ("Dentist old", detail(-900).as_str()),
+        ]
+    );
+
+    let timed = format!("DTSTART:{}T120000Z\r\nSUMMARY:Noon", day(30).0);
+    event("noon", timed).await;
+    let noon = ctx.search(1, "noon").await.remove(0);
+    assert_eq!(noon.kind, Kind::Event);
+    let hour = noon.detail.split_whitespace().nth(1).unwrap().to_owned();
+    assert!(["13:00", "14:00"].contains(&&*hour), "{hour}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_was_written_in_an_event_or_a_contact_is_searched() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.addressbook("ann", "people").await;
+    let fields = format!(
+        "DTSTART:{}T100000Z\r\nSUMMARY;X-A=\"b:c\":Lunch\\, at the har\r\n bour\r\nLOCATION:Pier 4\r\n\
+         DESCRIPTION:Bring\\nÉCLAIRS\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\n\
+         DESCRIPTION:Reminder\r\nEND:VALARM",
+        day(2).0
+    );
+    ctx.event("ann", "home", "lunch-uid", &fields).await;
+    for query in ["harbour", "lunch, pier", "bring éclairs", "4 HARBOUR"] {
+        assert_eq!(
+            ctx.found(1, query).await,
+            ["Lunch, at the harbour"],
+            "{query}"
+        );
+    }
+    for query in [
+        "vevent",
+        "summary",
+        "lunch-uid",
+        "reminder",
+        "b:c",
+        "lunch dinner",
+    ] {
+        assert!(ctx.search(1, query).await.is_empty(), "{query}");
+    }
+
+    let fields =
+        "FN:Zoe <b>Martin</b>\r\nORG:Bakery\r\nEMAIL:zoe@example.net\r\nTEL:+33 6 12 34 56 78";
+    ctx.contact("ann", "people", "z", fields).await;
+    ctx.contact("ann", "people", "n", "FN:\r\nEMAIL:nameless@example.net")
+        .await;
+    for query in [
+        "zoe",
+        "bakery",
+        "zoe@example",
+        "0612345678".trim_start_matches('0'),
+    ] {
+        let hits = ctx.search(1, query).await;
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!((hits[0].kind, &*hits[0].detail), (Kind::Contact, "Bakery"));
+        assert_eq!(hits[0].title, "Zoe <b>Martin</b>");
+    }
+    assert!(ctx.search(1, "nameless").await.is_empty());
+
+    let long = "é".repeat(200);
+    for query in [
+        "",
+        " ",
+        "\"",
+        "%",
+        "_",
+        "'; DROP TABLE user; --",
+        "\\",
+        "🙂",
+        &long,
+    ] {
+        assert!(ctx.search(1, query).await.is_empty(), "{query}");
+    }
+    let many = format!("{}nowhere", "zoe ".repeat(10));
+    assert_eq!(ctx.search(1, &many).await.len(), 1, "the first words count");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_answers_a_few_rows_of_both_kinds() {
+    let ctx = setup().await;
+    ok(&ctx.app, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.addressbook("ann", "people").await;
+    for i in 0..10 {
+        let fields = format!("DTSTART:{}T100000Z\r\nSUMMARY:Zoe {i}", day(i + 1).0);
+        ctx.event("ann", "home", &format!("e{i}"), &fields).await;
+        ctx.contact("ann", "people", &format!("c{i}"), &format!("FN:Zoe {i}"))
+            .await;
+    }
+    let hits = ctx.search(1, "zoe").await;
+    let kinds: Vec<Kind> = hits.iter().map(|h| h.kind).collect();
+    use Kind::{Contact, Event};
+    assert_eq!(kinds, [Event, Event, Event, Contact, Contact]);
+    assert_eq!(hits.len(), MAX_HITS);
 }
