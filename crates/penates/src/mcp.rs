@@ -3,11 +3,14 @@
 //! the principals they are a member of). See Lific PEN-DOC-22.
 
 mod agenda;
+mod card;
+mod contacts;
 mod finder;
 mod invitations;
 mod series;
 
 pub use agenda::SCHEMA as LOOK_SCHEMA;
+pub use contacts::SCHEMA as CONTACTS_SCHEMA;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1493,17 +1496,26 @@ impl ContactFields {
         })
     }
 
-    /// Whether a line named `name` (without group) is replaced.
-    fn replaces(&self, name: &str) -> bool {
-        match name {
-            "FN" | "N" => self.name.is_some(),
-            "EMAIL" => self.emails.is_some(),
-            "TEL" => self.phones.is_some(),
-            "ORG" => self.org.is_some(),
-            "NOTE" => self.note.is_some(),
-            "REV" => true,
-            _ => false,
+    /// Changes `card`; an address or number it has already keeps what is said of it.
+    fn change(&self, card: &mut card::Card) {
+        if let Some(name) = &self.name {
+            card.rename(name);
         }
+        if let Some(emails) = &self.emails {
+            let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+            card.set_emails(&kept(emails, &card.emails(), same));
+        }
+        if let Some(phones) = &self.phones {
+            let same = |a: &str, b: &str| digits(a) == digits(b);
+            card.set_phones(&kept(phones, &card.phones(), same));
+        }
+        if let Some(org) = &self.org {
+            card.set_org(org);
+        }
+        if let Some(note) = &self.note {
+            card.set_note(note);
+        }
+        card.stamp();
     }
 
     fn lines(&self, out: &mut Vec<ContentLine>) {
@@ -1525,6 +1537,23 @@ impl ContactFields {
         }
         out.push(line("REV", stamp()));
     }
+}
+
+/// The values wanted, each on the line of `old` that has it.
+fn kept(
+    wanted: &[String],
+    old: &[card::Entry<String>],
+    same: impl Fn(&str, &str) -> bool,
+) -> Vec<(Option<usize>, Option<crate::contacts::Kind>, String)> {
+    let mut out: Vec<(Option<usize>, _, String)> = Vec::with_capacity(wanted.len());
+    for value in wanted {
+        let free = |e: &&card::Entry<String>| {
+            same(&e.value, value) && !out.iter().any(|(at, ..)| *at == Some(e.at))
+        };
+        let at = old.iter().find(free).map(|e| e.at);
+        out.push((at, None, value.clone()));
+    }
+    out
 }
 
 fn rrule_arg(value: &str) -> Result<String, ToolError> {
@@ -2536,7 +2565,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         self.cal
             .write_all(vec![ObjectEdit {
                 principal: cal.principal.clone(),
-                cal_id: cal.id.clone(),
+                collection: cal.id.clone(),
                 object_id,
                 edit: Edit::Trash {
                     old: object.get_ics().to_owned(),
@@ -2617,38 +2646,29 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let p = self.principal(caller).await?;
         let ab = self.addressbook(&p, &a.addressbook_id).await?;
         let (object_id, object) = self.find_contact(&ab, uid).await?;
-        let lines = parse_lines(object.get_vcf());
         check_name(
             "current_name",
             &a.current_name,
-            &contact_summary(&lines).name,
+            &contact_summary(&parse_lines(object.get_vcf())).name,
         )?;
-        let mut kept: Vec<ContentLine> = Vec::with_capacity(lines.len() + 8);
-        let mut nested = 0usize;
-        for l in lines {
-            let name = base_name(&l.name).to_ascii_uppercase();
-            match name.as_str() {
-                "BEGIN" => nested += 1,
-                "END" => {
-                    nested = nested.saturating_sub(1);
-                    if nested == 0 {
-                        fields.lines(&mut kept);
-                    }
-                }
-                _ if nested == 1 && fields.replaces(&name) => continue,
-                _ => {}
-            }
-            kept.push(l);
-        }
-        let updated = AddressObject::from_vcf(generate(&kept))
+        let unreadable = || invalid("this contact can't be read here");
+        let mut card = card::Card::read(object.get_vcf()).ok_or_else(unreadable)?;
+        fields.change(&mut card);
+        let updated = AddressObject::from_vcf(card.text())
             .map_err(|e| invalid(format!("invalid contact: {e}")))?;
         if updated.get_vcard().get_uid() != Some(uid) {
             return Err(invalid("the contact's uid changed"));
         }
-        self.addr
-            .put_object(&ab.principal, &ab.id, &object_id, updated, true)
-            .await
-            .map_err(store_err)?;
+        let edit = rustical_store::ObjectEdit {
+            principal: ab.principal.clone(),
+            collection: ab.id.clone(),
+            object_id,
+            edit: rustical_store::Edit::Replace {
+                object: updated,
+                old: object.get_vcf().to_owned(),
+            },
+        };
+        self.addr.write_all(vec![edit]).await.map_err(store_err)?;
         tracing::info!(user = caller.user.id, "contact updated over MCP");
         self.contact_result(&ab, uid).await
     }

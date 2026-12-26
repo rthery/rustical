@@ -6,6 +6,7 @@
 
 pub mod agenda;
 mod app_tokens;
+pub mod contacts;
 mod mcp;
 mod pages;
 
@@ -71,6 +72,7 @@ pub const MIGRATIONS: &[&str] = &[
     penates_core::auth::SCHEMA_SLIDING,
     penates_core::tokens::DEVICE_SCHEMA,
     mcp::LOOK_SCHEMA,
+    mcp::CONTACTS_SCHEMA,
 ];
 
 #[derive(Debug, Clone, Deserialize)]

@@ -1,5 +1,6 @@
-use crate::{CollectionMetadata, Error, addressbook::Addressbook};
+use crate::{CollectionMetadata, Error, ObjectEdit, addressbook::Addressbook};
 use async_trait::async_trait;
+use chrono::NaiveDateTime;
 use rustical_ical::AddressObject;
 
 #[async_trait]
@@ -31,6 +32,12 @@ pub trait AddressbookReadStore: Send + Sync + 'static {
         principal: &str,
         addressbook_id: &str,
     ) -> Result<Vec<(String, AddressObject)>, Error>;
+    /// The objects in the trash and when they were put there.
+    async fn get_deleted_objects(
+        &self,
+        principal: &str,
+        addressbook_id: &str,
+    ) -> Result<Vec<(String, NaiveDateTime, AddressObject)>, Error>;
     async fn get_object(
         &self,
         principal: &str,
@@ -81,6 +88,10 @@ pub trait AddressbookWriteStore: Send + Sync + 'static {
         addressbook_id: &str,
         object_id: &str,
     ) -> Result<(), Error>;
+
+    /// Does all of `edits`, or none: [`Error::Changed`] when an object is no longer as one
+    /// of them says.
+    async fn write_all(&self, edits: Vec<ObjectEdit<AddressObject>>) -> Result<(), Error>;
 
     async fn import_addressbook(
         &self,

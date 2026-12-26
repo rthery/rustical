@@ -177,6 +177,17 @@ mod tests {
             panic!()
         }
 
+        async fn get_deleted_objects(
+            &self,
+            _principal: &str,
+            _addressbook_id: &str,
+        ) -> Result<
+            Vec<(String, chrono::NaiveDateTime, rustical_ical::AddressObject)>,
+            rustical_store::Error,
+        > {
+            panic!()
+        }
+
         async fn get_objects(
             &self,
             _principal: &str,

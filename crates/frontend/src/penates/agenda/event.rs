@@ -230,6 +230,8 @@ pub struct NewQuery {
     c: Option<String>,
     o: Option<String>,
     k: Option<String>,
+    /// The address of a guest.
+    g: Option<String>,
 }
 
 pub async fn new(
@@ -271,6 +273,14 @@ pub async fn new(
             let last = day_of(Some(&last)).unwrap_or(ctx.day);
             (ctx.day, last.max(ctx.day))
         });
+        let address = q.g.filter(|g| g.contains('@') && g.len() <= 254);
+        let guest = address.filter(|_| ctx.has_mail).map(|address| Guest {
+            name: address.clone(),
+            address,
+            answer: Answer::Waiting,
+            organizer: false,
+            me: false,
+        });
         let form = Form {
             data: None,
             title: String::new(),
@@ -290,7 +300,7 @@ pub async fn new(
                 .collect(),
             other_reminders: 0,
             free: false,
-            guests: Vec::new(),
+            guests: guest.into_iter().collect(),
             may_invite: ctx.has_mail,
         };
         Ok((ctx, form))
@@ -435,7 +445,7 @@ impl Form {
         let long = |text: &str, max: usize| text.chars().count() > max;
         let back = ctx.url(ctx.view, ctx.day);
         html! {
-            form class="formpage scroll" id="form" data-event=[&self.data] data-back=(back) autocomplete="off" {
+            form class="formpage scroll" id="form" data-event=[&self.data] data-back=(back) data-guests=[(self.data.is_none() && !self.guests.is_empty()).then_some("changed")] autocomplete="off" {
                 div class="form__head" {
                     a class="icon-btn" href=(back) data-leave aria-label=(t(l, "Close without saving", "Fermer sans enregistrer")) { (icon("x")) }
                     input class="bigline" name="title" value=(self.title) maxlength=(MAX_LINE) disabled[long(&self.title, MAX_LINE)] placeholder=(t(l, "Add a title", "Ajoute un titre")) aria-label=(t(l, "Title", "Titre")) autofocus[self.data.is_none()];

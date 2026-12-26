@@ -284,7 +284,7 @@ END:VCALENDAR";
         let text = |title: &str| object(title).get_ics().to_owned();
         let edit = |cal: &str, edit: Edit| ObjectEdit {
             principal: "user".into(),
-            cal_id: cal.into(),
+            collection: cal.into(),
             object_id: "a".into(),
             edit,
         };

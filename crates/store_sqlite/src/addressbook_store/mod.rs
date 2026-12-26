@@ -2,10 +2,12 @@ use super::ChangeOperation;
 use crate::BEGIN_IMMEDIATE;
 use async_trait::async_trait;
 use caldata::parser::ParserError;
+use chrono::NaiveDateTime;
 use rustical_ical::AddressObject;
 use rustical_store::{
     Addressbook, AddressbookReadStore, AddressbookWriteStore, CollectionMetadata,
-    CollectionOperation, CollectionOperationInfo, Error, synctoken::format_synctoken,
+    CollectionOperation, CollectionOperationInfo, Edit, Error, ObjectEdit,
+    synctoken::format_synctoken,
 };
 use sqlx::{Acquire, Executor, Sqlite, SqlitePool, Transaction};
 use tokio::sync::mpsc::Sender;
@@ -521,6 +523,55 @@ impl SqliteAddressbookStore {
         Ok(())
     }
 
+    async fn replace_object_impl<'e, E: Executor<'e, Database = Sqlite>>(
+        executor: E,
+        principal: &str,
+        addressbook_id: &str,
+        object_id: &str,
+        object: &AddressObject,
+        old: &str,
+    ) -> Result<(), Error> {
+        let done = sqlx::query(
+            "UPDATE addressobjects SET vcf = ?, updated_at = datetime() WHERE (principal, addressbook_id, id) = (?, ?, ?) AND deleted_at IS NULL AND vcf = ?",
+        )
+        .bind(object.get_vcf())
+        .bind(principal)
+        .bind(addressbook_id)
+        .bind(object_id)
+        .bind(old)
+        .execute(executor)
+        .await
+        .map_err(crate::Error::from)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
+    /// Puts an object in the trash when it holds `old`, or takes it out of it (`None`).
+    async fn trash_or_restore_impl<'e, E: Executor<'e, Database = Sqlite>>(
+        executor: E,
+        principal: &str,
+        addressbook_id: &str,
+        object_id: &str,
+        old: Option<&str>,
+    ) -> Result<(), Error> {
+        let trash = "UPDATE addressobjects SET deleted_at = datetime(), updated_at = datetime() WHERE (principal, addressbook_id, id) = (?, ?, ?) AND deleted_at IS NULL AND vcf = ?";
+        let restore = "UPDATE addressobjects SET deleted_at = NULL, updated_at = datetime() WHERE (principal, addressbook_id, id) = (?, ?, ?) AND deleted_at IS NOT NULL";
+        let mut query = sqlx::query(if old.is_some() { trash } else { restore })
+            .bind(principal)
+            .bind(addressbook_id)
+            .bind(object_id);
+        if let Some(old) = old {
+            query = query.bind(old);
+        }
+        let done = query.execute(executor).await.map_err(crate::Error::from)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     async fn restore_object_impl<'e, E: Executor<'e, Database = Sqlite>>(
         executor: E,
         principal: &str,
@@ -616,6 +667,26 @@ impl AddressbookReadStore for SqliteAddressbookStore {
                 .map(|(id, res)| res.map(|obj| (id, obj)))
                 .collect::<Result<Vec<_>, _>>()?)
         }
+    }
+
+    #[instrument]
+    async fn get_deleted_objects(
+        &self,
+        principal: &str,
+        addressbook_id: &str,
+    ) -> Result<Vec<(String, NaiveDateTime, AddressObject)>, rustical_store::Error> {
+        let rows: Vec<(String, NaiveDateTime, String)> = sqlx::query_as(
+            "SELECT id, deleted_at, vcf FROM addressobjects WHERE principal = ? AND addressbook_id = ? AND deleted_at IS NOT NULL",
+        )
+        .bind(principal)
+        .bind(addressbook_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(crate::Error::from)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, at, vcf)| Some((id, at, AddressObject::from_vcf(vcf).ok()?)))
+            .collect())
     }
 
     #[instrument]
@@ -820,6 +891,61 @@ impl AddressbookWriteStore for SqliteAddressbookStore {
                 .push_topic,
         );
 
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
+    async fn write_all(&self, edits: Vec<ObjectEdit<AddressObject>>) -> Result<(), Error> {
+        let mut tx = self
+            .db
+            .begin_with(BEGIN_IMMEDIATE)
+            .await
+            .map_err(crate::Error::from)?;
+        // The last state of each book, told to the phones once all is written.
+        let mut told: Vec<(&str, &str, String, String)> = Vec::new();
+        for e in &edits {
+            let (principal, book, id) = (&e.principal, &e.collection, &e.object_id);
+            let known = told
+                .iter()
+                .position(|(p, b, ..)| p == principal && b == book);
+            let at = if let Some(at) = known {
+                at
+            } else {
+                let found = Self::get_addressbook_impl(&mut *tx, principal, book, false).await?;
+                told.push((principal, book, found.push_topic, String::new()));
+                told.len() - 1
+            };
+            let operation = match &e.edit {
+                Edit::Add(object) => {
+                    match Self::get_object_impl(&mut *tx, principal, book, id, false).await {
+                        Ok(_) => return Err(Error::Changed),
+                        Err(Error::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    Self::put_object_impl(&mut *tx, principal, book, id, object, true).await?;
+                    ChangeOperation::Add
+                }
+                Edit::Replace { object, old } => {
+                    Self::replace_object_impl(&mut *tx, principal, book, id, object, old).await?;
+                    ChangeOperation::Add
+                }
+                Edit::Trash { old } => {
+                    Self::trash_or_restore_impl(&mut *tx, principal, book, id, Some(old)).await?;
+                    ChangeOperation::Delete
+                }
+                Edit::Restore => {
+                    Self::trash_or_restore_impl(&mut *tx, principal, book, id, None).await?;
+                    ChangeOperation::Add
+                }
+            };
+            told[at].3 =
+                Self::log_object_operation(&mut tx, principal, book, id, operation).await?;
+        }
+        let told: Vec<(String, String)> = told.into_iter().map(|t| (t.2, t.3)).collect();
+        tx.commit().await.map_err(crate::Error::from)?;
+        for (topic, sync_token) in told {
+            self.send_push_notification(CollectionOperationInfo::Content { sync_token }, topic);
+        }
         Ok(())
     }
 

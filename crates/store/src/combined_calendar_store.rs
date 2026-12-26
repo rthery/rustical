@@ -229,7 +229,7 @@ impl CalendarWriteStore for CombinedCalendarStore {
 
     /// Stores with a prefix are read only.
     async fn write_all(&self, edits: Vec<ObjectEdit>) -> Result<(), crate::Error> {
-        let prefixed = |e: &ObjectEdit| self.stores.keys().any(|p| e.cal_id.starts_with(p));
+        let prefixed = |e: &ObjectEdit| self.stores.keys().any(|p| e.collection.starts_with(p));
         if edits.iter().any(prefixed) {
             return Err(crate::Error::ReadOnly);
         }

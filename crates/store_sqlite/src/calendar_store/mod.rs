@@ -1205,7 +1205,7 @@ impl CalendarWriteStore for SqliteCalendarStore {
         // The last state of each calendar, told to the phones once all is written.
         let mut told: Vec<(String, String)> = Vec::with_capacity(edits.len());
         for e in &edits {
-            let (principal, cal_id, id) = (&e.principal, &e.cal_id, &e.object_id);
+            let (principal, cal_id, id) = (&e.principal, &e.collection, &e.object_id);
             let calendar = Self::get_calendar_impl(&mut *tx, principal, cal_id, false).await?;
             if calendar.subscription_url.is_some() {
                 return Err(Error::ReadOnly);

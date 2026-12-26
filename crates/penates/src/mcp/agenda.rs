@@ -123,7 +123,7 @@ impl Step {
         };
         Ok(ObjectEdit {
             principal: self.owner.clone(),
-            cal_id: self.calendar.clone(),
+            collection: self.calendar.clone(),
             object_id: self.object.clone(),
             edit,
         })
@@ -208,7 +208,7 @@ fn mail(e: ToolError) -> Why {
 }
 
 /// Text from an event with nothing that hides or reorders it.
-fn plain(value: &str) -> String {
+pub fn plain(value: &str) -> String {
     let mut last = ' ';
     value
         .chars()

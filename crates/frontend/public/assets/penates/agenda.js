@@ -3,10 +3,8 @@
 (() => {
   const HOME = "/frontend/agenda";
   const HOUR = 56;
-  const $ = (s, from = document) => from.querySelector(s);
-  const $$ = (s, from = document) => [...from.querySelectorAll(s)];
-  const t = (en, fr) => (document.documentElement.lang.startsWith("fr") ? fr : en);
-  const phone = () => matchMedia("(max-width: 767.98px)").matches;
+  const kit = window.diariumPages(HOME, { keep: () => $(".wk__scroll")?.scrollTop, ready: (scroll) => ready(scroll), submit: (form) => saveForm(form) });
+  const { $, $$, t, phone, OFFLINE, post, load, go, refresh, toast, open, fail, ask } = kit;
   const pad = (n) => String(n).padStart(2, "0");
   const hm = (m) => `${pad(Math.floor(m / 60) % 24)}:${pad(m % 60)}`;
   const minutes = (text) => text.split(":").reduce((h, m) => h * 60 + +m, 0);
@@ -21,119 +19,6 @@
   const data = () => JSON.parse($("#cal")?.dataset.cal || "{}");
   const ref = ({ c, o, k }) => ({ c, o, k });
 
-  /* The server */
-
-  const OFFLINE = () => t("No connection. Check the Wi-Fi or the VPN, then try again.", "Pas de connexion. Vérifie le Wi-Fi ou le VPN, puis réessaie.");
-
-  // What was answered, or `error` in words.
-  async function post(path, body) {
-    let res;
-    try {
-      res = await fetch(`${HOME}/${path}`, { method: "POST", redirect: "manual", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    } catch {
-      return { error: OFFLINE(), lost: true };
-    }
-    if (res.type === "opaqueredirect") return { error: t("You are signed out. Reload the page.", "Tu es déconnecté. Recharge la page.") };
-    const answer = await res.json().catch(() => ({}));
-    if (res.ok) return answer;
-    return { changed: answer.changed, unsure: answer.unsure, error: answer.error || t("That didn't work. Try again.", "Ça n'a pas marché. Réessaie.") };
-  }
-
-  // A page of the calendar, or null when the browser must open it itself.
-  async function load(url) {
-    const res = await fetch(url);
-    const isOurs = !res.redirected && (res.headers.get("Content-Type") || "").startsWith("text/html");
-    const page = isOurs && new DOMParser().parseFromString(await res.text(), "text/html");
-    return page && $("#cal", page) ? page : null;
-  }
-
-  let turn = 0;
-  let loaded = Date.now();
-  async function go(url, push = true) {
-    const mine = ++turn;
-    $("#cal")?.setAttribute("aria-busy", "true");
-    let page;
-    try {
-      page = await load(url);
-    } catch {
-      $("#cal")?.removeAttribute("aria-busy");
-      toast(OFFLINE());
-      return false;
-    }
-    if (mine !== turn) return false;
-    if (!page) {
-      location.assign(url);
-      return false;
-    }
-    const scroll = $(".wk__scroll")?.scrollTop;
-    for (const d of $$("dialog[open]")) d.close();
-    $("#main").replaceChildren(...$("#main", page).childNodes);
-    const side = $("#sidebar");
-    const at = side.scrollTop;
-    side.replaceChildren(...$("#sidebar", page).childNodes);
-    side.scrollTop = at;
-    document.title = page.title;
-    if (push) {
-      history.pushState(null, "", url);
-      if (side.matches(":popover-open")) side.hidePopover();
-    }
-    loaded = Date.now();
-    ready(scroll);
-    return true;
-  }
-  const refresh = () => go(location.href, false);
-
-  function toast(text, undo) {
-    const item = document.createElement("div");
-    item.className = "toast";
-    const label = document.createElement("span");
-    label.className = "toast__text";
-    label.textContent = text;
-    item.append(label);
-    const button = (name, content, act) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = name;
-      b.textContent = content;
-      b.addEventListener("click", () => {
-        item.remove();
-        act?.();
-      });
-      item.append(b);
-      return b;
-    };
-    if (undo) {
-      button("btn", t("Undo", "Annuler"), async () => {
-        const { error } = await post("undo", { undo });
-        await refresh();
-        toast(error || t("Undone", "Annulé"));
-      });
-    }
-    button("icon-btn", "×").setAttribute("aria-label", t("Dismiss", "Fermer"));
-    $(".toasts").replaceChildren(item);
-    setTimeout(() => item.remove(), 8000);
-  }
-
-  /* Dialogs */
-
-  function open(dialog, near) {
-    dialog.style.left = dialog.style.top = "";
-    if (!dialog.open) dialog.showModal();
-    if (!near || phone() || !dialog.classList.contains("float")) return;
-    const { offsetWidth: w, offsetHeight: h } = dialog;
-    let x = near.right + 8;
-    if (x + w > innerWidth - 12) x = near.left - w - 8;
-    if (x < 12) x = Math.max(12, Math.min(innerWidth - w - 12, near.left + near.width / 2 - w / 2));
-    dialog.style.left = `${x}px`;
-    dialog.style.top = `${Math.max(12, Math.min(innerHeight - h - 12, near.top))}px`;
-  }
-
-  function fail(box, text) {
-    const line = $("[data-error]", box);
-    line.hidden = !text;
-    if (text) $("span", line).textContent = text;
-  }
-
   async function openCard(url, near) {
     let page;
     try {
@@ -147,34 +32,6 @@
     const dialog = $("#card");
     dialog.replaceChildren(card);
     dialog.setAttribute("aria-label", card.getAttribute("aria-label"));
-    open(dialog, near);
-  }
-
-  // A mail that may have left is sent again only by a button that says so.
-  function offerAgain(form, on) {
-    const again = $("[data-anyway]", form);
-    if (!again) return;
-    again.hidden = !on;
-    $("[data-first]", form).hidden = on;
-    // Not on this button: a second Enter must not send.
-    if (on) $("[data-close]", form).focus();
-  }
-
-  // Sends the form of a dialog, which stays open and says why when it is refused.
-  function ask(dialog, near, send) {
-    const form = $("form", dialog);
-    fail(form, "");
-    offerAgain(form, false);
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      if (form.ariaBusy) return;
-      form.ariaBusy = "true";
-      const answer = await send(form);
-      form.ariaBusy = null;
-      if (answer.unsure) offerAgain(form, true);
-      if (answer.error) return fail(form, answer.error);
-      dialog.close();
-    };
     open(dialog, near);
   }
 
@@ -585,7 +442,7 @@
       else if (cell) newDay(cell.dataset.day, cell.getBoundingClientRect());
       return;
     }
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || a.origin !== location.origin || !a.pathname.startsWith(HOME) || a.hasAttribute("download")) return;
+    if (!kit.isOurs(e, a)) return;
     const near = a.getBoundingClientRect();
     if ("close" in a.dataset && a.closest("dialog")) a.closest("dialog").close();
     else if ("card" in a.dataset) openCard(a.href, near);
@@ -608,17 +465,6 @@
     if (y < scroll.scrollTop || y > scroll.scrollTop + scroll.clientHeight - 120) scroll.scrollTop = y - 120;
     newAt(slot, from);
   }
-
-  document.addEventListener("submit", (e) => {
-    const form = e.target;
-    if (form.id === "form") {
-      e.preventDefault();
-      saveForm(form);
-    } else if (form.getAttribute("action")?.startsWith(HOME)) {
-      e.preventDefault();
-      go(`${form.getAttribute("action")}?${new URLSearchParams(new FormData(form))}`);
-    }
-  });
 
   let was = {};
   document.addEventListener("focusin", ({ target }) => {
@@ -666,24 +512,10 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && drag) return drop();
-    if (e.key === "Enter" && e.target.matches("[data-guest]")) {
-      e.preventDefault();
-      return addGuest(e.target.form);
-    }
-    if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches("input:not([type=checkbox]), select, textarea") || $("#form")) return;
-    if ($(".popover:popover-open")) return;
-    const dialog = $("dialog[open]");
-    if (e.key === "/" && !dialog) {
-      e.preventDefault();
-      return $(".topbar .search input").focus();
-    }
-    const act = /^[a-z]$/i.test(e.key) && $(`[data-key~="${e.key.toLowerCase()}"]`, dialog || document);
-    if (!act) return;
+    if (e.key !== "Enter" || !e.target.matches("[data-guest]")) return;
     e.preventDefault();
-    act.click();
+    addGuest(e.target.form);
   });
-
-  addEventListener("popstate", () => go(location.href, false));
 
   /* What depends on the window and the hour */
 
@@ -736,7 +568,7 @@
   }, 60000);
   // Phones change the same calendars.
   document.addEventListener("visibilitychange", () => {
-    if (isIdle() && Date.now() - loaded > 60000) refresh();
+    if (isIdle() && Date.now() - kit.loaded > 60000) refresh();
   });
 
   const WAITING = "diarium-waiting";

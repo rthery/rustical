@@ -9,14 +9,14 @@ pub struct CalendarQuery {
     pub time_end: Option<NaiveDate>,
 }
 
-/// What [`CalendarWriteStore::write_all`] does to one object. `old` is the text it must
-/// still hold.
+/// What `write_all` does to one object of a calendar or an address book. `old` is the text
+/// it must still hold.
 #[derive(Debug, Clone)]
-pub enum Edit {
+pub enum Edit<T = CalendarObject> {
     /// Adds it. Only a copy in the trash may have its place.
-    Add(CalendarObject),
+    Add(T),
     Replace {
-        object: CalendarObject,
+        object: T,
         old: String,
     },
     /// Puts it in the trash.
@@ -28,11 +28,12 @@ pub enum Edit {
 }
 
 #[derive(Debug, Clone)]
-pub struct ObjectEdit {
+pub struct ObjectEdit<T = CalendarObject> {
     pub principal: String,
-    pub cal_id: String,
+    /// The calendar or address book.
+    pub collection: String,
     pub object_id: String,
-    pub edit: Edit,
+    pub edit: Edit<T>,
 }
 
 #[async_trait]

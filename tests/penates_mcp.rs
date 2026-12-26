@@ -29,6 +29,8 @@ use rustical_store::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "penates_mcp/contacts.rs"]
+mod contacts;
 #[path = "penates_mcp/pages.rs"]
 mod pages;
 
@@ -244,8 +246,13 @@ async fn setup_with(home: Option<chrono_tz::Tz>, nuntium: Option<NuntiumConfig>)
         4,
     );
     let pages = penates.agenda(addr_store.clone(), cal_store.clone());
+    let contacts = penates.contacts(addr_store.clone(), cal_store.clone());
     let app = penates
-        .wrap(app.layer(axum::Extension(pages)), Some(mcp))
+        .wrap(
+            app.layer(axum::Extension(pages))
+                .layer(axum::Extension(contacts)),
+            Some(mcp),
+        )
         .unwrap();
     let atrium = fake_atrium(dir.path());
     let mail = Arc::new(Mutex::new(Mail::default()));

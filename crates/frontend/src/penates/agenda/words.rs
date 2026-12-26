@@ -83,7 +83,7 @@ pub fn capital(text: &str) -> String {
         .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
 }
 
-fn number(l: Lang, day: NaiveDate) -> String {
+pub fn number(l: Lang, day: NaiveDate) -> String {
     match (l, day.day()) {
         (Lang::Fr, 1) => "1er".to_owned(),
         (_, n) => n.to_string(),

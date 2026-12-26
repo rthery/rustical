@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub mod agenda;
 pub mod books;
 pub mod calendars;
+pub mod contacts;
 pub mod devices;
 pub mod public;
 pub mod trash;
@@ -58,12 +59,33 @@ static AGENDA_SCRIPT: Asset = Asset::new(
     include_bytes!("../../public/assets/penates/agenda.js"),
     "text/javascript; charset=utf-8",
 );
-static EXTRA: [&Asset; 5] = [
+static PAGES_SCRIPT: Asset = Asset::new(
+    "diarium-pages",
+    "js",
+    include_bytes!("../../public/assets/penates/pages.js"),
+    "text/javascript; charset=utf-8",
+);
+static CONTACTS_STYLESHEET: Asset = Asset::new(
+    "contacts",
+    "css",
+    include_bytes!("../../public/assets/penates/contacts.css"),
+    "text/css; charset=utf-8",
+);
+static CONTACTS_SCRIPT: Asset = Asset::new(
+    "contacts",
+    "js",
+    include_bytes!("../../public/assets/penates/contacts.js"),
+    "text/javascript; charset=utf-8",
+);
+static EXTRA: [&Asset; 8] = [
     &STYLESHEET,
     &SCRIPT,
     &ICONS,
     &AGENDA_STYLESHEET,
     &AGENDA_SCRIPT,
+    &PAGES_SCRIPT,
+    &CONTACTS_STYLESHEET,
+    &CONTACTS_SCRIPT,
 ];
 
 /// The web app manifest and `/_p/{file}`: the shared Penates assets and Diarium's own.
@@ -242,7 +264,31 @@ impl Shell {
             search: Some(search),
             actions: Some(actions),
             styles: &[STYLESHEET.url(), AGENDA_STYLESHEET.url()],
-            scripts: &[AGENDA_SCRIPT.url()],
+            scripts: &[PAGES_SCRIPT.url(), AGENDA_SCRIPT.url()],
+        };
+        self.signed_in(user, title, main, around)
+    }
+
+    /// A page of the contacts, laid out like those of the calendar.
+    fn contacts_page(
+        &self,
+        user: &Principal,
+        title: &str,
+        sidebar: Markup,
+        search: Markup,
+        actions: Markup,
+        main: &Markup,
+    ) -> Response {
+        let around = Around {
+            sidebar,
+            search: Some(search),
+            actions: Some(actions),
+            styles: &[
+                STYLESHEET.url(),
+                AGENDA_STYLESHEET.url(),
+                CONTACTS_STYLESHEET.url(),
+            ],
+            scripts: &[PAGES_SCRIPT.url(), CONTACTS_SCRIPT.url()],
         };
         self.signed_in(user, title, main, around)
     }
@@ -256,6 +302,13 @@ impl Shell {
                     a class=(class) href=(agenda::HOME) {
                         span class="tabbar__icon" { (icon("calendar-days")) }
                         span class="nav-item__label" { (t(l, "Calendar", "Agenda")) }
+                    }
+                    // The bar of a phone has no room for it.
+                    @if class == "nav-item" {
+                        a class=(class) href=(contacts::HOME) {
+                            span class="tabbar__icon" { (icon("contact-round")) }
+                            span class="nav-item__label" { "Contacts" }
+                        }
                     }
                 }
                 @for s in Section::ALL {

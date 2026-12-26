@@ -21,8 +21,9 @@ use super::{Shell, icon, t};
 mod event;
 pub use event::look_url;
 mod grid;
+pub use grid::title;
 mod others;
-mod words;
+pub mod words;
 mod write;
 
 /// Where the calendar opens.
@@ -451,6 +452,8 @@ fn sidebar(ctx: &Ctx, by: &Signed, place: &Place) -> Markup {
             div class="side__head" { span { (t(l, "Others", "Autres")) } }
             @for c in ctx.cals.iter().filter(|c| c.read_only) { (row(c)) }
         }
+        div class="side__sep" {}
+        a class="nav-item" href=(super::contacts::HOME) { (icon("contact-round")) span class="nav-item__label" { "Contacts" } }
         @if ctx.cals.is_empty() {
             a class="nav-item" href={ "/frontend/user/" (by.principal.id) "/calendar" } { (icon("plus")) span class="nav-item__label" { (t(l, "Add a calendar", "Ajouter un agenda")) } }
         }
@@ -477,6 +480,7 @@ fn tabs(ctx: &Ctx, place: &Place) -> Markup {
                 span class="tabbar__icon" { (icon("eye")) }
                 span { (t(l, "Calendars", "Agendas")) }
             }
+            (tab(super::contacts::HOME, "contact-round", "Contacts", false, false))
             (tab(&format!("{HOME}/settings"), "settings", t(l, "Settings", "Réglages"), matches!(place, Place::Settings), false))
         }
     }
