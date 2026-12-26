@@ -29,6 +29,9 @@ use rustical_store::{
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "penates_mcp/pages.rs"]
+mod pages;
+
 const ORIGIN: &str = "http://127.0.0.1:7105";
 
 fn user(token: &str) -> Option<User> {
@@ -144,6 +147,7 @@ fn fake_nuntium(dir: &Path, mail: Arc<Mutex<Mail>>) -> tokio::task::JoinHandle<(
 }
 
 struct Ctx {
+    penates: Arc<Penates<rustical_store_sqlite::SqlitePrincipalStore>>,
     mail: Arc<Mutex<Mail>>,
     app: axum::Router,
     principals: Arc<rustical_store_sqlite::SqlitePrincipalStore>,
@@ -239,11 +243,15 @@ async fn setup_with(home: Option<chrono_tz::Tz>, nuntium: Option<NuntiumConfig>)
         false,
         4,
     );
-    let app = penates.wrap(app, Some(mcp)).unwrap();
+    let pages = penates.agenda(addr_store.clone(), cal_store.clone());
+    let app = penates
+        .wrap(app.layer(axum::Extension(pages)), Some(mcp))
+        .unwrap();
     let atrium = fake_atrium(dir.path());
     let mail = Arc::new(Mutex::new(Mail::default()));
     let nuntium = fake_nuntium(dir.path(), Arc::clone(&mail));
     Ctx {
+        penates,
         mail,
         app,
         principals,
