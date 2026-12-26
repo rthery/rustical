@@ -2,7 +2,7 @@ import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
-import { alertBox, colorField, field, frame, holdsField, icon, more, ownerField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
+import { alertBox, field, frame, holdsField, icon, more, ownerField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
 
 @customElement("create-calendar-form")
 export class CreateCalendarForm extends LitElement {
@@ -25,8 +25,6 @@ export class CreateCalendarForm extends LitElement {
   subscriptionUrl: string | null
   components: Set<string>
   @state()
-  color: string = '#007aff'
-  @state()
   isSubscription: boolean = false
   @state()
   timezones: Array<String> = []
@@ -38,7 +36,6 @@ export class CreateCalendarForm extends LitElement {
 
   reset(e: Event) {
     (e.target as HTMLDialogElement).querySelector('form')?.reset()
-    this.color = '#007aff'
     this.isSubscription = false
     this.error = ''
   }
@@ -57,7 +54,6 @@ export class CreateCalendarForm extends LitElement {
         ${textField(t("Name", "Nom"), 'name', '', undefined, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
         ${textField(t("Description (optional)", "Description (facultative)"), 'description')}
-        ${colorField(this.color, hex => this.color = hex)}
         ${more(html`${holdsField(new Set(['VEVENT', 'VTODO']))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`,
     })
   }
@@ -102,7 +98,6 @@ export class CreateCalendarForm extends LitElement {
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.timezone_id ? `<CAL:calendar-timezone-id>${escapeXml(this.timezone_id)}</CAL:calendar-timezone-id>` : ''}
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ''}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ''}
             <ICAL:calendar-order>${order}</ICAL:calendar-order>
             ${(this.isSubscription && this.subscriptionUrl) ? `<CS:source><href>${escapeXml(this.subscriptionUrl)}</href></CS:source>` : ''}
             <CAL:supported-calendar-component-set>

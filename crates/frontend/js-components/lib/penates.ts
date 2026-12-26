@@ -49,32 +49,6 @@ export function ownerField(user: string) {
     </select></span><span class="field__help">${t("You can't change this later.", "Impossible à changer plus tard.")}</span></label>`
 }
 
-// Apple's calendar colors (same list in src/penates/mod.rs).
-const COLORS: Array<[string, string, string]> = [
-  ['Red', '#ff3b30', 'Rouge'], ['Orange', '#ff9500', 'Orange'], ['Yellow', '#ffcc00', 'Jaune'], ['Green', '#34c759', 'Vert'],
-  ['Teal', '#30b0c7', 'Turquoise'], ['Blue', '#007aff', 'Bleu'], ['Indigo', '#5856d6', 'Indigo'], ['Purple', '#af52de', 'Violet'],
-  ['Pink', '#ff2d55', 'Rose'], ['Brown', '#a2845e', 'Marron'], ['Gray', '#8e8e93', 'Gris'], ['None', '', 'Aucune'],
-]
-
-const rgb = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
-
-// The English name, which the swatch classes use.
-export function colorName(color: string): string {
-  if (!/^#[0-9a-f]{6}/i.test(color)) return 'None'
-  const want = rgb(color)
-  const distance = (hex: string) => rgb(hex).reduce((sum, c, i) => sum + (c - want[i]) ** 2, 0)
-  return COLORS.filter(([, hex]) => hex).reduce((a, b) => distance(b[1]) < distance(a[1]) ? b : a)[0]
-}
-
-// `value` stays exactly what an app set until another swatch is picked.
-export function colorField(value: string, pick: (hex: string) => void) {
-  const current = colorName(value)
-  return html`<fieldset><legend class="field__label">${t("Color in calendar apps", "Couleur dans les applications")}</legend><div class="swatches">
-    ${COLORS.map(([name, hex, fr]) => html`<button type="button" class="swatch swatch--${name.toLowerCase()}"
-      aria-pressed=${String(name === current)} @click=${() => pick(hex)}><i></i>${t(name, fr)}</button>`)}
-  </div></fieldset>`
-}
-
 export function holdsField(components: Set<string>) {
   const all = [["VEVENT", t("Events", "Événements")], ["VTODO", t("Tasks", "Tâches")], ["VJOURNAL", t("Journal entries", "Entrées de journal")]]
   return html`<fieldset><legend class="field__label">${t("Can hold", "Peut contenir")}</legend><div class="checks">

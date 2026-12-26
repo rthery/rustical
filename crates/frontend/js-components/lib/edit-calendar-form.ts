@@ -2,7 +2,7 @@ import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
 import { getTimezones } from "./timezones.ts";
-import { alertBox, colorField, field, frame, holdsField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
+import { alertBox, field, frame, holdsField, reason, reloadWith, textField, timezoneField, t } from "./penates.ts";
 
 @customElement("edit-calendar-form")
 export class EditCalendarForm extends LitElement {
@@ -24,8 +24,6 @@ export class EditCalendarForm extends LitElement {
   description: string = ''
   @property()
   timezone_id: string = ''
-  @property()
-  color: string = ''
   @property({
     converter: {
       fromAttribute: (value, _type) => new Set(value ? JSON.parse(value) : []),
@@ -37,8 +35,6 @@ export class EditCalendarForm extends LitElement {
   @property({ type: Boolean })
   plain: boolean = false
   @state()
-  picked: string | null = null
-  @state()
   timezones: Array<String> = []
 
   constructor() {
@@ -48,7 +44,6 @@ export class EditCalendarForm extends LitElement {
 
   reset(e: Event) {
     (e.target as HTMLDialogElement).querySelector('form')?.reset()
-    this.picked = null
     this.error = ''
   }
 
@@ -60,7 +55,6 @@ export class EditCalendarForm extends LitElement {
         ${alertBox(this.error)}
         ${textField(t("Name", "Nom"), 'name', this.displayname)}
         ${textField(t("Description (optional)", "Description (facultative)"), 'description', this.description)}
-        ${colorField(this.picked ?? this.color, hex => this.picked = hex)}
         ${this.plain ? html`${holdsField(this.components)}${timezoneField(this.timezones, this.timezone_id)}` : ''}`,
     })
   }
@@ -74,7 +68,6 @@ export class EditCalendarForm extends LitElement {
       this.timezone_id = field(form, 'tz')
       this.components = new Set(new FormData(form).getAll('comp') as string[])
     }
-    this.color = this.picked ?? this.color
     if (!this.displayname) {
       this.error = t("Give it a name.", "Donne-lui un nom.")
       return
@@ -89,13 +82,12 @@ export class EditCalendarForm extends LitElement {
         'Content-Type': 'application/xml'
       },
       body: `
-      <propertyupdate xmlns="DAV:" xmlns:CAL="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:ICAL="http://apple.com/ns/ical/">
+      <propertyupdate xmlns="DAV:" xmlns:CAL="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/">
         <set>
           <prop>
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.timezone_id ? `<CAL:calendar-timezone-id>${escapeXml(this.timezone_id)}</CAL:calendar-timezone-id>` : ''}
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ''}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ''}
             <CAL:supported-calendar-component-set>
               ${Array.from(this.components.keys()).map(comp => `<CAL:comp name="${escapeXml(comp)}" />`).join('\n')}
             </CAL:supported-calendar-component-set>
@@ -105,7 +97,6 @@ export class EditCalendarForm extends LitElement {
           <prop>
             ${!this.timezone_id ? `<CAL:calendar-timezone-id />` : ''}
             ${!this.description ? '<CAL:calendar-description />' : ''}
-            ${!this.color ? '<ICAL:calendar-color />' : ''}
           </prop>
         </remove>
       </propertyupdate>

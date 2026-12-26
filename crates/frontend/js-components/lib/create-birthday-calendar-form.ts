@@ -1,7 +1,7 @@
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { escapeXml } from ".";
-import { alertBox, colorField, field, frame, reason, reloadWith, textField, t } from "./penates.ts";
+import { alertBox, field, frame, reason, reloadWith, textField, t } from "./penates.ts";
 
 @customElement("create-birthday-calendar-form")
 export class CreateBirthdayCalendarForm extends LitElement {
@@ -23,12 +23,9 @@ export class CreateBirthdayCalendarForm extends LitElement {
   book: string = ''
 
   description: string = ''
-  @state()
-  color: string = '#ff2d55'
 
   reset(e: Event) {
     (e.target as HTMLDialogElement).querySelector('form')?.reset()
-    this.color = '#ff2d55'
     this.error = ''
   }
 
@@ -39,8 +36,7 @@ export class CreateBirthdayCalendarForm extends LitElement {
       body: html`
         ${alertBox(this.error)}
         <p class="muted">${t(`Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.`, `Les anniversaires du carnet ${this.book} y apparaissent. Il est en lecture seule et suit le carnet d'adresses.`)}</p>
-        ${textField(t("Name", "Nom"), 'name', this.displayname)}
-        ${colorField(this.color, hex => this.color = hex)}`,
+        ${textField(t("Name", "Nom"), 'name', this.displayname)}`,
     })
   }
 
@@ -68,7 +64,6 @@ export class CreateBirthdayCalendarForm extends LitElement {
           <prop>
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ''}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ''}
             <ICAL:calendar-order>${order}</ICAL:calendar-order>
             <CAL:supported-calendar-component-set>
               <CAL:comp name="VEVENT" />

@@ -686,86 +686,6 @@ function ownerField(user) {
       ${groups.map((g) => b`<option value=${g}>${g}${t(", shared with the group", ", partagé avec le groupe")}</option>`)}
     </select></span><span class="field__help">${t("You can't change this later.", "Impossible à changer plus tard.")}</span></label>`;
 }
-var COLORS = [
-	[
-		"Red",
-		"#ff3b30",
-		"Rouge"
-	],
-	[
-		"Orange",
-		"#ff9500",
-		"Orange"
-	],
-	[
-		"Yellow",
-		"#ffcc00",
-		"Jaune"
-	],
-	[
-		"Green",
-		"#34c759",
-		"Vert"
-	],
-	[
-		"Teal",
-		"#30b0c7",
-		"Turquoise"
-	],
-	[
-		"Blue",
-		"#007aff",
-		"Bleu"
-	],
-	[
-		"Indigo",
-		"#5856d6",
-		"Indigo"
-	],
-	[
-		"Purple",
-		"#af52de",
-		"Violet"
-	],
-	[
-		"Pink",
-		"#ff2d55",
-		"Rose"
-	],
-	[
-		"Brown",
-		"#a2845e",
-		"Marron"
-	],
-	[
-		"Gray",
-		"#8e8e93",
-		"Gris"
-	],
-	[
-		"None",
-		"",
-		"Aucune"
-	]
-];
-var rgb = (hex) => [
-	1,
-	3,
-	5
-].map((i) => parseInt(hex.slice(i, i + 2), 16));
-function colorName(color) {
-	if (!/^#[0-9a-f]{6}/i.test(color)) return "None";
-	const want = rgb(color);
-	const distance = (hex) => rgb(hex).reduce((sum, c, i) => sum + (c - want[i]) ** 2, 0);
-	return COLORS.filter(([, hex]) => hex).reduce((a, b) => distance(b[1]) < distance(a[1]) ? b : a)[0];
-}
-function colorField(value, pick) {
-	const current = colorName(value);
-	return b`<fieldset><legend class="field__label">${t("Color in calendar apps", "Couleur dans les applications")}</legend><div class="swatches">
-    ${COLORS.map(([name, hex, fr]) => b`<button type="button" class="swatch swatch--${name.toLowerCase()}"
-      aria-pressed=${String(name === current)} @click=${() => pick(hex)}><i></i>${t(name, fr)}</button>`)}
-  </div></fieldset>`;
-}
 function holdsField(components) {
 	const all = [
 		["VEVENT", t("Events", "Événements")],
@@ -881,14 +801,12 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 		this.displayname = "";
 		this.book = "";
 		this.description = "";
-		this.color = "#ff2d55";
 	}
 	createRenderRoot() {
 		return this;
 	}
 	reset(e) {
 		e.target.querySelector("form")?.reset();
-		this.color = "#ff2d55";
 		this.error = "";
 	}
 	render() {
@@ -901,8 +819,7 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
 			body: b`
         ${alertBox(this.error)}
         <p class="muted">${t(`Birthdays and anniversaries from ${this.book} appear in it. It is read only and follows the address book.`, `Les anniversaires du carnet ${this.book} y apparaissent. Il est en lecture seule et suit le carnet d'adresses.`)}</p>
-        ${textField(t("Name", "Nom"), "name", this.displayname)}
-        ${colorField(this.color, (hex) => this.color = hex)}`
+        ${textField(t("Name", "Nom"), "name", this.displayname)}`
 		});
 	}
 	async submit(e) {
@@ -922,7 +839,6 @@ var CreateBirthdayCalendarForm = class CreateBirthdayCalendarForm extends i {
           <prop>
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ""}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ""}
             <ICAL:calendar-order>${order}</ICAL:calendar-order>
             <CAL:supported-calendar-component-set>
               <CAL:comp name="VEVENT" />
@@ -945,7 +861,6 @@ __decorate([n()], CreateBirthdayCalendarForm.prototype, "principal", void 0);
 __decorate([n()], CreateBirthdayCalendarForm.prototype, "addr_id", void 0);
 __decorate([n()], CreateBirthdayCalendarForm.prototype, "displayname", void 0);
 __decorate([n()], CreateBirthdayCalendarForm.prototype, "book", void 0);
-__decorate([r()], CreateBirthdayCalendarForm.prototype, "color", void 0);
 CreateBirthdayCalendarForm = __decorate([t$1("create-birthday-calendar-form")], CreateBirthdayCalendarForm);
 // lib/timezones.ts
 var timezonesPromise = null;
@@ -968,14 +883,12 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 		super();
 		this.error = "";
 		this.user = "";
-		this.color = "#007aff";
 		this.isSubscription = false;
 		this.timezones = [];
 		getTimezones().then((timezones) => this.timezones = timezones);
 	}
 	reset(e) {
 		e.target.querySelector("form")?.reset();
-		this.color = "#007aff";
 		this.isSubscription = false;
 		this.error = "";
 	}
@@ -999,7 +912,6 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
         ${textField(t("Name", "Nom"), "name", "", void 0, this.isSubscription ? t("School holidays", "Vacances scolaires") : t("Sports club", "Club de sport"))}
         ${ownerField(this.user)}
         ${textField(t("Description (optional)", "Description (facultative)"), "description")}
-        ${colorField(this.color, (hex) => this.color = hex)}
         ${more(b`${holdsField(/* @__PURE__ */ new Set(["VEVENT", "VTODO"]))}${timezoneField(this.timezones, Intl.DateTimeFormat().resolvedOptions().timeZone)}`)}`
 		});
 	}
@@ -1036,7 +948,6 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.timezone_id ? `<CAL:calendar-timezone-id>${escapeXml(this.timezone_id)}</CAL:calendar-timezone-id>` : ""}
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ""}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ""}
             <ICAL:calendar-order>${order}</ICAL:calendar-order>
             ${this.isSubscription && this.subscriptionUrl ? `<CS:source><href>${escapeXml(this.subscriptionUrl)}</href></CS:source>` : ""}
             <CAL:supported-calendar-component-set>
@@ -1057,7 +968,6 @@ var CreateCalendarForm = class CreateCalendarForm extends i {
 __decorate([n({ attribute: "dialog-id" })], CreateCalendarForm.prototype, "dialogId", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "error", void 0);
 __decorate([n()], CreateCalendarForm.prototype, "user", void 0);
-__decorate([r()], CreateCalendarForm.prototype, "color", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "isSubscription", void 0);
 __decorate([r()], CreateCalendarForm.prototype, "timezones", void 0);
 CreateCalendarForm = __decorate([t$1("create-calendar-form")], CreateCalendarForm);
@@ -1174,16 +1084,13 @@ var EditCalendarForm = class EditCalendarForm extends i {
 		this.displayname = "";
 		this.description = "";
 		this.timezone_id = "";
-		this.color = "";
 		this.components = /* @__PURE__ */ new Set();
 		this.plain = false;
-		this.picked = null;
 		this.timezones = [];
 		getTimezones().then((timezones) => this.timezones = timezones);
 	}
 	reset(e) {
 		e.target.querySelector("form")?.reset();
-		this.picked = null;
 		this.error = "";
 	}
 	render() {
@@ -1197,7 +1104,6 @@ var EditCalendarForm = class EditCalendarForm extends i {
         ${alertBox(this.error)}
         ${textField(t("Name", "Nom"), "name", this.displayname)}
         ${textField(t("Description (optional)", "Description (facultative)"), "description", this.description)}
-        ${colorField(this.picked ?? this.color, (hex) => this.picked = hex)}
         ${this.plain ? b`${holdsField(this.components)}${timezoneField(this.timezones, this.timezone_id)}` : ""}`
 		});
 	}
@@ -1210,7 +1116,6 @@ var EditCalendarForm = class EditCalendarForm extends i {
 			this.timezone_id = field(form, "tz");
 			this.components = new Set(new FormData(form).getAll("comp"));
 		}
-		this.color = this.picked ?? this.color;
 		if (!this.displayname) {
 			this.error = t("Give it a name.", "Donne-lui un nom.");
 			return;
@@ -1223,13 +1128,12 @@ var EditCalendarForm = class EditCalendarForm extends i {
 			method: "PROPPATCH",
 			headers: { "Content-Type": "application/xml" },
 			body: `
-      <propertyupdate xmlns="DAV:" xmlns:CAL="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:ICAL="http://apple.com/ns/ical/">
+      <propertyupdate xmlns="DAV:" xmlns:CAL="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/">
         <set>
           <prop>
             <displayname>${escapeXml(this.displayname)}</displayname>
             ${this.timezone_id ? `<CAL:calendar-timezone-id>${escapeXml(this.timezone_id)}</CAL:calendar-timezone-id>` : ""}
             ${this.description ? `<CAL:calendar-description>${escapeXml(this.description)}</CAL:calendar-description>` : ""}
-            ${this.color ? `<ICAL:calendar-color>${escapeXml(this.color)}</ICAL:calendar-color>` : ""}
             <CAL:supported-calendar-component-set>
               ${Array.from(this.components.keys()).map((comp) => `<CAL:comp name="${escapeXml(comp)}" />`).join("\n")}
             </CAL:supported-calendar-component-set>
@@ -1239,7 +1143,6 @@ var EditCalendarForm = class EditCalendarForm extends i {
           <prop>
             ${!this.timezone_id ? `<CAL:calendar-timezone-id />` : ""}
             ${!this.description ? "<CAL:calendar-description />" : ""}
-            ${!this.color ? "<ICAL:calendar-color />" : ""}
           </prop>
         </remove>
       </propertyupdate>
@@ -1259,13 +1162,11 @@ __decorate([n()], EditCalendarForm.prototype, "cal_id", void 0);
 __decorate([n()], EditCalendarForm.prototype, "displayname", void 0);
 __decorate([n()], EditCalendarForm.prototype, "description", void 0);
 __decorate([n()], EditCalendarForm.prototype, "timezone_id", void 0);
-__decorate([n()], EditCalendarForm.prototype, "color", void 0);
 __decorate([n({ converter: {
 	fromAttribute: (value, _type) => new Set(value ? JSON.parse(value) : []),
 	toAttribute: (value, _type) => JSON.stringify(value)
 } })], EditCalendarForm.prototype, "components", void 0);
 __decorate([n({ type: Boolean })], EditCalendarForm.prototype, "plain", void 0);
-__decorate([r()], EditCalendarForm.prototype, "picked", void 0);
 __decorate([r()], EditCalendarForm.prototype, "timezones", void 0);
 EditCalendarForm = __decorate([t$1("edit-calendar-form")], EditCalendarForm);
 // lib/import-addressbook-form.ts

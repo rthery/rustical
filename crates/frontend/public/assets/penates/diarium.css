@@ -45,29 +45,8 @@
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 legend { padding: 0; }
 
-/* The one place real color shows: picking the color calendar apps will use. */
-.swatches { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-1); margin-top: var(--space-1); }
-.swatch { display: grid; justify-items: center; gap: var(--space-1); padding: var(--space-2) 0; border: 0; border-radius: var(--radius-m); background: none; font-size: var(--type-caption-size); line-height: var(--type-caption-line); font-weight: var(--weight-medium); }
-.swatch:hover { background: var(--color-surface-1); }
-.swatch i { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; outline: 1px solid var(--color-border-control); outline-offset: -1px; }
-.swatch[aria-pressed="true"] { background: var(--color-surface-2); font-weight: var(--weight-semibold); }
-.swatch[aria-pressed="true"] i { outline: 2px solid var(--color-fg); outline-offset: 2px; }
-
 .file { display: flex; align-items: center; gap: var(--space-3); min-height: 64px; padding: var(--space-2) var(--space-3); border: 1px dashed var(--color-border-control); border-radius: var(--radius-m); width: 100%; background: none; text-align: start; }
 .file > span { flex: 1; min-width: 0; display: grid; }
-
-.swatch--red i { background: #ff3b30; }
-.swatch--orange i { background: #ff9500; }
-.swatch--yellow i { background: #ffcc00; }
-.swatch--green i { background: #34c759; }
-.swatch--teal i { background: #30b0c7; }
-.swatch--blue i { background: #007aff; }
-.swatch--indigo i { background: #5856d6; }
-.swatch--purple i { background: #af52de; }
-.swatch--pink i { background: #ff2d55; }
-.swatch--brown i { background: #a2845e; }
-.swatch--gray i { background: #8e8e93; }
-.swatch--none i { background: transparent; }
 
 .pagehead__title { min-width: 0; }
 .d-row__open { display: block; }
