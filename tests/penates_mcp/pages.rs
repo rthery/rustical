@@ -1165,3 +1165,42 @@ async fn a_restart_does_not_send_a_mail_twice() {
     restarted.tell(&user, &mail("three")).await.unwrap();
     assert_eq!(ctx.sent().len(), 2);
 }
+
+thread_local! {
+    static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps what each thread logs apart: the tests beside this one log too.
+struct Log;
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|log| log.extend_from_slice(bytes));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_log_has_no_words_that_were_searched() {
+    let lines = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| Log)
+        .finish();
+    tracing::subscriber::set_global_default(lines).unwrap();
+    tracing::callsite::rebuild_interest_cache();
+    let ctx = setup().await;
+    let cookie = ctx.ann().await;
+    for path in [
+        "/search?q=oncology",
+        "/nowhere?q=oncology&mail=eve%40example.net",
+    ] {
+        open(&ctx.app, &cookie, path).await;
+    }
+    let log = String::from_utf8(LOG.take()).unwrap();
+    assert!(log.contains("GET /frontend/agenda/nowhere"), "{log}");
+    assert!(!log.contains("oncology") && !log.contains("eve%"), "{log}");
+}

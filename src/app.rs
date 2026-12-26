@@ -167,14 +167,14 @@ pub fn make_app<
                         otel.name = tracing::field::display(format!(
                             "{} {}",
                             request.method(),
-                            request.uri()
+                            request.uri().path()
                         )),
                         ua = tracing::field::Empty,
                     )
                 })
                 .on_request(|req: &Request, span: &Span| {
                     span.record("method", display(req.method()));
-                    span.record("path", display(req.uri()));
+                    span.record("path", display(req.uri().path()));
                     if let Some(ua) = req.headers().typed_get::<UserAgent>() {
                         span.record("ua", display(ua));
                     }
