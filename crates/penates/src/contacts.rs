@@ -264,6 +264,8 @@ pub struct Detail {
     pub person: Person,
     pub first: String,
     pub last: String,
+    /// The name it is shown with, when it is not made of the first and last name.
+    pub own_name: Option<String>,
     pub departments: Vec<String>,
     pub emails: Vec<Item<String>>,
     pub phones: Vec<Item<String>>,
@@ -298,6 +300,8 @@ pub struct Save {
     pub book: Option<String>,
     pub first: Option<String>,
     pub last: Option<String>,
+    /// The name it is shown with, empty for the one made of the first and last name.
+    pub shown: Option<String>,
     pub org: Option<String>,
     pub job: Option<String>,
     pub note: Option<String>,
@@ -378,6 +382,8 @@ pub struct Trashed {
 #[derive(Debug, Clone)]
 pub struct Photo {
     pub mime: &'static str,
+    /// The version of its contact.
+    pub tag: String,
     pub bytes: Vec<u8>,
 }
 
@@ -392,7 +398,8 @@ pub trait Contacts: Send + Sync {
     /// The best first, and the words they are for.
     async fn search(&self, user: &User, query: &str) -> Result<(Vec<Person>, How)>;
     async fn open(&self, user: &User, contact: &Ref) -> Result<Detail>;
-    async fn photo(&self, user: &User, contact: &Ref) -> Result<Photo>;
+    /// `None` when the contact is still at version `seen`.
+    async fn photo(&self, user: &User, contact: &Ref, seen: &str) -> Result<Option<Photo>>;
     async fn save(&self, user: &User, save: Save) -> Result<Done>;
     /// Puts contacts in the trash.
     async fn delete(&self, user: &User, contacts: &[Ref]) -> Result<Done>;
@@ -426,5 +433,13 @@ pub fn same_number(a: &str, b: &str) -> bool {
         let near = near.strip_prefix('0').filter(|n| !n.starts_with('0'));
         far && near.is_some_and(|n| n.len() >= 8 && far_digits.ends_with(n))
     };
-    !x.is_empty() && (x == y || at_home(a, &x, &y) || at_home(b, &y, &x))
+    // 1-800-FLOWERS, *123# and an extension are more than their digits.
+    let more = |n: &str| -> String {
+        let is_more = |c: &char| c.is_alphabetic() || matches!(c, '*' | '#');
+        n.chars()
+            .filter(is_more)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    !x.is_empty() && (x == y || at_home(a, &x, &y) || at_home(b, &y, &x)) && more(a) == more(b)
 }

@@ -33,7 +33,7 @@
 /* form */
 .cedit { max-width: 720px; } .cedit > .alert { margin-bottom: 20px; } .etitle { flex: 1; font-size: 22px; line-height: 28px; } .epic { display: flex; align-items: center; gap: 20px; padding: 0 0 24px 44px; } .epic__p { display: grid; } .epic canvas { width: 112px; height: 112px; border-radius: 50%; object-fit: cover; }
 .epic label:has(:focus-visible), .dropzone label:has(:focus-visible) { outline: 2px solid var(--color-fg); outline-offset: 2px; }
-.fcol--2 { grid-template-columns: 1fr 1fr; } .fcol--bd { display: grid; gap: 8px; grid-template-columns: 84px 1fr 104px; } .fcol--town { display: grid; gap: 8px; grid-template-columns: 120px 1fr 1fr; } .flines { display: grid; gap: 8px; } .flines:empty { display: none; } .faddr { display: grid; gap: 8px; } .faddr textarea { min-height: 48px; padding: 11px 12px; line-height: 24px; resize: none; field-sizing: content; }
+.fcol--2 { grid-template-columns: 1fr 1fr; } .fshown { display: grid; gap: 8px; grid-column: 1 / -1; } .fcol--bd { display: grid; gap: 8px; grid-template-columns: 84px 1fr 104px; } .fcol--town { display: grid; gap: 8px; grid-template-columns: 120px 1fr 1fr; } .flines { display: grid; gap: 8px; } .flines:empty { display: none; } .faddr { display: grid; gap: 8px; } .faddr textarea { min-height: 48px; padding: 11px 12px; line-height: 24px; resize: none; field-sizing: content; }
 .fline > .w-kind { width: 128px; flex: none; } .fline > .text-field { flex: 1; min-width: 0; } .fkept { padding-inline-start: 44px; }
 
 /* birthdays and doubles */

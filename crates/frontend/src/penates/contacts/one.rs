@@ -3,7 +3,7 @@
 use axum::extract::Query;
 use axum::response::{IntoResponse, Response};
 use chrono::{Datelike, NaiveDate, Utc};
-use http::{HeaderValue, header};
+use http::{HeaderMap, HeaderValue, StatusCode, header};
 use maud::{Html as Markup, html};
 use penates_ui::Lang;
 use rustical_penates::agenda::{How, Search};
@@ -313,11 +313,29 @@ pub async fn with(shell: Shell, by: Signed, Query(q): Query<ContactQuery>) -> Re
     axum::response::Html(body.into_string()).into_response()
 }
 
-pub async fn photo(shell: Shell, by: Signed, Query(q): Query<ContactQuery>) -> Response {
-    // The address changes with the contact.
-    const KEEP: &str = "private, max-age=31536000, immutable";
-    match by.contacts.photo(&by.user, &q.into()).await {
-        Ok(photo) => from_contact(photo.mime, KEEP, photo.bytes),
+pub async fn photo(
+    shell: Shell,
+    by: Signed,
+    headers: HeaderMap,
+    Query(q): Query<ContactQuery>,
+) -> Response {
+    // Kept, and asked again each time: a session that ended shows it no more.
+    const KEEP: &str = "private, no-cache";
+    let seen = headers.get(header::IF_NONE_MATCH);
+    let seen = seen.and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let seen = seen.trim_start_matches("W/").trim_matches('"');
+    match by.contacts.photo(&by.user, &q.into(), seen).await {
+        Ok(Some(photo)) => {
+            let mut res = from_contact(photo.mime, KEEP, photo.bytes);
+            if let Ok(tag) = HeaderValue::try_from(format!("\"{}\"", photo.tag)) {
+                res.headers_mut().insert(header::ETAG, tag);
+            }
+            res
+        }
+        Ok(None) => {
+            let keep = [(header::CACHE_CONTROL, KEEP)];
+            (StatusCode::NOT_MODIFIED, keep).into_response()
+        }
         Err(e) => refused(shell.lang(), e),
     }
 }

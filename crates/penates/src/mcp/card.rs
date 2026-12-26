@@ -1,7 +1,8 @@
 //! A vCard that is changed line by line, so that what the pages don't know stays as it is:
-//! a line nobody changed keeps its very bytes. Versions 3.0 and 4.0. See Lific PEN-DOC-27.
+//! a line nobody changed keeps its very bytes. Versions 3.0 and 4.0, and 2.1 from files. See Lific PEN-DOC-27.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use base64::Engine as _;
@@ -9,7 +10,7 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use chrono::NaiveDate;
 
-use super::{components, escape, unescape};
+use super::{escape, unescape};
 use crate::contacts::{Address, Birthday, Kind, same_number};
 
 /// Bytes of a written line before it is folded.
@@ -21,6 +22,15 @@ const MAX_PHOTO: usize = 4 << 20;
 /// Pixels of a side of a photo that is shown, and of all of it.
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 40_000_000;
+/// Lines of a contact beside the members of a group, and with them.
+const MAX_LINES: usize = 2000;
+const MAX_ALL: usize = 20_000;
+/// Groups read from one contact, and bytes of a label.
+const MAX_GROUPS: usize = 500;
+const MAX_LABEL: usize = 400;
+/// Components read from one value, and values from the parameters of one line.
+const MAX_PARTS: usize = 64;
+const MAX_PARAMS: usize = 1000;
 
 #[derive(Debug, Clone)]
 struct Param {
@@ -43,6 +53,8 @@ struct Line {
     gone: bool,
     /// Whether it belongs to the contact itself.
     own: bool,
+    /// Written in a way of version 2.1.
+    dated: bool,
 }
 
 /// A value and what the contact says it is.
@@ -73,6 +85,7 @@ impl Line {
             value,
             gone: false,
             own: true,
+            dated: false,
         }
     }
 
@@ -89,9 +102,25 @@ impl Line {
             Some((g, n)) => (Some(g.to_owned()), n),
             None => (None, name),
         };
-        let mut params = Vec::new();
+        if name.is_empty() {
+            return None;
+        }
+        let mut dated = false;
+        let mut params: Vec<Param> = Vec::new();
+        let mut count = 0;
         while let Some(after) = rest.strip_prefix(';') {
-            let (key, after) = after.split_once('=')?;
+            count += 1;
+            if count > MAX_PARAMS {
+                return None;
+            }
+            let end = after.find(['=', ';', ':'])?;
+            let (key, after) = after.split_at(end);
+            let Some(after) = after.strip_prefix('=') else {
+                dated = true;
+                params.extend(bare_param(key));
+                rest = after;
+                continue;
+            };
             let mut values = Vec::with_capacity(1);
             rest = after;
             loop {
@@ -102,6 +131,10 @@ impl Line {
                     (value, rest) = rest.split_at(rest.find([';', ':', ','])?);
                 }
                 values.push(plain_param(value));
+                count += 1;
+                if count > MAX_PARAMS {
+                    return None;
+                }
                 match rest.strip_prefix(',') {
                     Some(after) => rest = after,
                     None => break,
@@ -112,7 +145,7 @@ impl Line {
                 values,
             });
         }
-        Some(Self {
+        let mut line = Self {
             id: 0,
             raw: String::new(),
             group,
@@ -121,7 +154,18 @@ impl Line {
             value: rest.strip_prefix(':')?.to_owned(),
             gone: false,
             own: false,
-        })
+            dated,
+        };
+        if line
+            .param("ENCODING")
+            .is_some_and(|e| e.eq_ignore_ascii_case(QUOTED))
+        {
+            line.value = unquoted(&line.value, line.param("CHARSET"));
+            line.drop_param("ENCODING");
+            line.drop_param("CHARSET");
+            line.dated = true;
+        }
+        Some(line)
     }
 
     fn param(&self, name: &str) -> Option<&str> {
@@ -149,6 +193,7 @@ impl Line {
             .flat_map(|p| &p.values)
             .flat_map(|v| v.split(','))
             .map(str::trim)
+            .take(MAX_PARTS)
     }
 
     fn is_type(&self, name: &str) -> bool {
@@ -234,6 +279,62 @@ impl Line {
     }
 }
 
+const QUOTED: &str = "QUOTED-PRINTABLE";
+
+/// A parameter of version 2.1, which leaves out what it is.
+fn bare_param(value: &str) -> Option<Param> {
+    let upper = value.trim().to_ascii_uppercase();
+    let (name, value) = match upper.as_str() {
+        "" | "INLINE" => return None,
+        QUOTED | "BASE64" | "B" | "7BIT" | "8BIT" => ("ENCODING", upper),
+        "URL" => ("VALUE", "uri".to_owned()),
+        _ => ("TYPE", upper),
+    };
+    Some(Param {
+        name: name.to_owned(),
+        values: vec![value],
+    })
+}
+
+/// A quoted-printable value as version 3 writes it.
+fn unquoted(value: &str, charset: Option<&str>) -> String {
+    let hex = |b: Option<&u8>| char::from(*b?).to_digit(16);
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        at += 1;
+        if b != b'=' {
+            out.push(b);
+            continue;
+        }
+        let pair = hex(bytes.get(at)).zip(hex(bytes.get(at + 1)));
+        let Some(b) = pair.and_then(|(h, l)| u8::try_from(h << 4 | l).ok()) else {
+            // The first of two is where the line was cut.
+            if bytes.get(at) != Some(&b'=') {
+                out.push(b);
+            }
+            continue;
+        };
+        at += 2;
+        match b {
+            b'\r' => {}
+            b'\n' => out.extend(b"\\n"),
+            b'\\' | b';' | b',' => out.extend([b'\\', b]),
+            b => out.push(b),
+        }
+    }
+    let latin = |b: Vec<u8>| b.into_iter().map(char::from).collect();
+    let is_latin = charset.is_some_and(|c| {
+        let c = c.to_ascii_lowercase();
+        c.starts_with("iso-8859-1") || c == "windows-1252"
+    });
+    if is_latin {
+        return latin(out);
+    }
+    String::from_utf8(out).unwrap_or_else(|e| latin(e.into_bytes()))
+}
+
 /// A parameter without `^n`, `^^` and `^'`.
 fn plain_param(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -274,6 +375,11 @@ fn push_param(out: &mut String, value: &str) {
 
 /// `value` cut at each `by` that is not escaped, as written.
 fn cut(value: &str, by: char) -> Vec<&str> {
+    cut_in(value, by, usize::MAX)
+}
+
+/// The same in `max` pieces, the last one with all the rest.
+fn cut_in(value: &str, by: char, max: usize) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut start, mut escaped) = (0, false);
     for (i, c) in value.char_indices() {
@@ -284,10 +390,28 @@ fn cut(value: &str, by: char) -> Vec<&str> {
         } else if c == by {
             out.push(&value[start..i]);
             start = i + by.len_utf8();
+            if out.len() + 1 >= max {
+                break;
+            }
         }
     }
     out.push(&value[start..]);
     out
+}
+
+/// One of the CATEGORIES, as text.
+fn group_name(value: &str) -> Cow<'_, str> {
+    if value.contains('\\') {
+        Cow::Owned(unescape(value).trim().to_owned())
+    } else {
+        Cow::Borrowed(value.trim())
+    }
+}
+
+/// The components of a structured value, as text.
+fn components(value: &str) -> Vec<String> {
+    let parts = cut_in(value, ';', MAX_PARTS);
+    parts.into_iter().map(unescape).collect()
 }
 
 /// `value` with some of its components replaced, the others as written.
@@ -306,7 +430,7 @@ fn with_parts(value: &str, parts: &[(usize, &str)]) -> String {
 
 /// The name in an Apple label: `_$!<Home>!$_`.
 fn label_name(value: &str) -> String {
-    let value = unescape(value);
+    let value = unescape(&value[..value.floor_char_boundary(MAX_LABEL)]);
     value
         .strip_prefix("_$!<")
         .and_then(|v| v.strip_suffix(">!$_"))
@@ -507,23 +631,52 @@ fn is_technical(name: &str) -> bool {
 impl Card {
     /// `None` for a text that is no vCard.
     pub fn read(vcf: &str) -> Option<Self> {
-        let mut lines: Vec<(String, String)> = Vec::new();
+        struct Read {
+            raw: String,
+            text: String,
+            quoted: bool,
+        }
+        let is = |line: &str, what: &str| line.trim().eq_ignore_ascii_case(what);
+        let old = vcf.lines().take(MAX_ALL).any(|l| is(l, "VERSION:2.1"));
+        let mut lines: Vec<Read> = Vec::new();
         for raw in vcf.split_inclusive('\n') {
             let text = raw.strip_suffix('\n').unwrap_or(raw);
             let text = text.strip_suffix('\r').unwrap_or(text);
             let folded = text.starts_with([' ', '\t']) || text.is_empty();
+            // A line that quoted-printable cut in two, and not the next field.
+            let goes_on = |l: &Read| {
+                l.quoted
+                    && l.text.ends_with('=')
+                    && (old && !is(text, "END:VCARD") || !text.contains(':'))
+            };
+            let is_full = lines.len() == MAX_ALL;
             match lines.last_mut() {
-                Some((whole, value)) if folded => {
-                    whole.push_str(raw);
-                    value.push_str(text.get(1..).unwrap_or_default());
+                Some(l) if goes_on(l) && (old || !folded) => {
+                    l.raw.push_str(raw);
+                    l.text.pop();
+                    l.text.push_str(text);
+                }
+                Some(l) if folded => {
+                    l.raw.push_str(raw);
+                    // Version 2.1 cuts at a space, which stays.
+                    let from = usize::from(!old);
+                    l.text.push_str(text.get(from..).unwrap_or_default());
                 }
                 _ if text.is_empty() => {}
-                _ => lines.push((raw.to_owned(), text.to_owned())),
+                _ if is_full => return None,
+                _ => {
+                    let head = text.split(':').next().unwrap_or_default();
+                    lines.push(Read {
+                        raw: raw.to_owned(),
+                        text: text.to_owned(),
+                        quoted: head.to_ascii_uppercase().contains(QUOTED),
+                    });
+                }
             }
         }
         let mut depth = 0_usize;
         let mut out = Vec::with_capacity(lines.len());
-        for (raw, text) in lines {
+        for Read { raw, text, .. } in lines {
             let mut line = Line::parse(&text)?;
             line.raw = raw;
             line.id = out.len();
@@ -544,10 +697,22 @@ impl Card {
         {
             last.raw.push_str("\r\n");
         }
-        Some(Self {
+        let card = Self {
             lines: out,
             changed: false,
-        })
+        };
+        card.fits().then_some(card)
+    }
+
+    /// Whether it has few enough lines to be read again.
+    pub fn fits(&self) -> bool {
+        let all = self.lines.iter().filter(|l| !l.gone);
+        let members = all
+            .clone()
+            .filter(|l| MEMBERS.contains(&l.name.as_str()))
+            .count();
+        let all = all.count();
+        all <= MAX_ALL && all - members <= MAX_LINES
     }
 
     pub fn new(uid: &str) -> Self {
@@ -566,6 +731,37 @@ impl Card {
         Self {
             lines,
             changed: true,
+        }
+    }
+
+    /// Writes what is of version 2.1 as version 3 does, and names the contact if nothing does.
+    pub fn modernize(&mut self) {
+        let version = self.value("VERSION").unwrap_or_default();
+        let old = !matches!(version.trim(), "3.0" | "4.0");
+        for l in self.lines.iter_mut().filter(|l| old || l.dated) {
+            l.raw.clear();
+            l.drop_param("CHARSET");
+            let encoding = l.param("ENCODING").map(str::to_ascii_lowercase);
+            match encoding.as_deref() {
+                Some("base64" | "b") => {
+                    l.set_param("ENCODING", "b");
+                    l.value.retain(|c| !c.is_whitespace());
+                }
+                Some(_) => l.drop_param("ENCODING"),
+                None => {}
+            }
+            self.changed = true;
+        }
+        if version.is_empty() {
+            self.lines.insert(1, Line::new("VERSION", "3.0".into()));
+            for (id, l) in self.lines.iter_mut().enumerate() {
+                l.id = id;
+            }
+        } else if old {
+            self.set("VERSION", "3.0".into());
+        }
+        if self.full_name().is_empty() {
+            self.set("FN", escape(&self.name()));
         }
     }
 
@@ -607,8 +803,11 @@ impl Card {
             .is_some_and(|(_, l)| l.value.trim() == "4.0")
     }
 
+    /// Without the start of its URI, as in [`Self::members`].
     pub fn uid(&self) -> Option<String> {
-        self.value("UID").filter(|u| !u.is_empty())
+        self.value("UID")
+            .map(|u| member_uid(&u).to_owned())
+            .filter(|u| !u.is_empty())
     }
 
     pub fn set_uid(&mut self, uid: &str) {
@@ -625,8 +824,9 @@ impl Card {
     }
 
     /// Adds a line after the last one of its name, or at the end.
-    fn add(&mut self, mut line: Line) {
-        line.id = self.lines.len();
+    fn add(&mut self, mut line: Line) -> usize {
+        let id = self.lines.len();
+        line.id = id;
         let same = self
             .lines
             .iter()
@@ -634,6 +834,7 @@ impl Card {
         let at = same.map_or_else(|| self.lines.len().saturating_sub(1), |at| at + 1);
         self.lines.insert(at, line);
         self.changed = true;
+        id
     }
 
     /// Takes line `at` away, with the label nothing else of its group needs.
@@ -664,7 +865,9 @@ impl Card {
             Some((at, _)) if value.is_empty() => self.remove(at),
             Some((at, _)) => self.change(at, |l| l.value = value),
             None if value.is_empty() => {}
-            None => self.add(Line::new(name, value)),
+            None => {
+                self.add(Line::new(name, value));
+            }
         }
     }
 
@@ -672,31 +875,22 @@ impl Card {
         self.set("REV", super::stamp());
     }
 
-    fn label(&self, line: &Line) -> Option<String> {
-        let group = line.group.as_ref()?;
-        self.all("X-ABLABEL")
-            .find(|(_, l)| l.group.as_ref() == Some(group))
-            .map(|(_, l)| label_name(&l.value))
-            .filter(|l| !l.is_empty())
-    }
-
-    /// The kind of a line, and the name that says more than it.
-    fn named(&self, line: &Line) -> (Kind, Option<String>) {
-        let kind = line.kind();
-        self.label(line)
-            .map_or((kind, None), |l| match l.to_ascii_lowercase().as_str() {
-                "home" => (Kind::Home, None),
-                "work" => (Kind::Work, None),
-                "mobile" => (Kind::Mobile, None),
-                "other" => (Kind::Other, None),
-                _ => (kind, Some(l)),
-            })
+    /// The first label of each group.
+    fn labels(&self) -> HashMap<&str, &Line> {
+        let mut out = HashMap::new();
+        for (_, l) in self.all("X-ABLABEL") {
+            if let Some(group) = l.group.as_deref() {
+                out.entry(group).or_insert(l);
+            }
+        }
+        out
     }
 
     fn entries<T>(&self, name: &str, value: impl Fn(&Line) -> Option<T>) -> Vec<Entry<T>> {
+        let labels = self.labels();
         self.all(name)
             .filter_map(|(at, l)| {
-                let (kind, label) = self.named(l);
+                let (kind, label) = named(l, &labels);
                 Some(Entry {
                     at,
                     kind,
@@ -745,7 +939,7 @@ impl Card {
         let Some(line) = self.lines.iter().find(|l| l.id == at) else {
             return;
         };
-        if self.named(line) == (kind, None) {
+        if named(line, &self.labels()) == (kind, None) {
             return;
         }
         let group = line.group.clone();
@@ -898,22 +1092,64 @@ impl Card {
             .unwrap_or_else(|| self.nameless())
     }
 
+    /// The ways apps make the name shown from the parts of a name.
+    fn made(&self, first: &str, last: &str) -> [String; 4] {
+        let two = |a: &str, b: &str| format!("{a} {b}").trim().to_owned();
+        let comma = if first.is_empty() || last.is_empty() {
+            String::new()
+        } else {
+            format!("{last}, {first}")
+        };
+        [self.said(), two(first, last), two(last, first), comma]
+    }
+
+    /// The name shown, when it is not made of the first and last name: "Mum".
+    pub fn own_name(&self) -> Option<String> {
+        let full = self.full_name();
+        let (first, last) = self.names();
+        let is_own = !full.is_empty()
+            && full != self.nameless()
+            && !self.made(&first, &last).contains(&full);
+        is_own.then_some(full)
+    }
+
     /// Names the contact, last: `was` is [`Self::names`] and `auto` [`Self::nameless`] before
-    /// anything else changed.
-    pub fn set_names(&mut self, first: &str, last: &str, was: &(String, String), auto: &str) {
-        let named = !first.is_empty() || !last.is_empty();
-        if (was.0.as_str(), was.1.as_str()) != (first, last) {
+    /// anything else changed. `shown` is the name it is shown with, empty for the one made of
+    /// the others, `None` when nobody changed it.
+    pub fn set_names(
+        &mut self,
+        first: &str,
+        last: &str,
+        shown: Option<&str>,
+        was: &(String, String),
+        auto: &str,
+    ) {
+        let full = self.full_name();
+        let is_auto = full.is_empty() || full == auto || full == self.nameless();
+        let way = self.made(&was.0, &was.1).iter().position(|n| *n == full);
+        let changed = (was.0.as_str(), was.1.as_str()) != (first, last);
+        if changed {
             let old = self.first("N").map_or(";;;;", |(_, l)| &l.value).to_owned();
             self.set("N", with_parts(&old, &[(0, last), (1, first)]));
-            let said = self.said();
-            let name = if said.is_empty() {
+        }
+        let named = !first.is_empty() || !last.is_empty();
+        let name = match shown {
+            Some(own) if !own.is_empty() => Some(own.to_owned()),
+            Some(_) => Some(self.said()),
+            None if is_auto && (changed || !named || full.is_empty()) => Some(self.said()),
+            None if changed && !is_auto => way.map(|w| {
+                let [said, ..] = self.made(first, last);
+                let new = std::mem::take(&mut self.made(first, last)[w]);
+                if new.is_empty() { said } else { new }
+            }),
+            None => None,
+        };
+        if let Some(name) = name {
+            let name = if name.is_empty() {
                 self.nameless()
             } else {
-                said
+                name
             };
-            self.set("FN", escape(&name));
-        } else if self.full_name().is_empty() || (!named && self.full_name() == auto) {
-            let name = if named { self.said() } else { self.nameless() };
             self.set("FN", escape(&name));
         }
         // Version 3 wants one, even empty.
@@ -1012,49 +1248,75 @@ impl Card {
                 });
             }
             (Some(at), None) => self.remove(at),
-            (None, Some(b)) => self.add(birthday_line(b, v4)),
+            (None, Some(b)) => {
+                self.add(birthday_line(b, v4));
+            }
             (None, None) => {}
         }
     }
 
     pub fn groups(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (_, l) in self.all("CATEGORIES") {
-            for g in cut(&l.value, ',') {
-                let g = unescape(g).trim().to_owned();
-                if !g.is_empty() && !out.contains(&g) {
-                    out.push(g);
-                }
-            }
-        }
-        out
+        let mut seen = HashSet::new();
+        self.all("CATEGORIES")
+            .flat_map(|(_, l)| {
+                cut_in(&l.value, ',', MAX_GROUPS + 1)
+                    .into_iter()
+                    .take(MAX_GROUPS)
+            })
+            .map(|g| group_name(g).into_owned())
+            .filter(|g| !g.is_empty() && seen.insert(g.clone()))
+            .take(MAX_GROUPS)
+            .collect()
+    }
+
+    fn in_group(&self, group: &str) -> bool {
+        self.all("CATEGORIES")
+            .flat_map(|(_, l)| cut(&l.value, ','))
+            .any(|g| group_name(g) == group)
     }
 
     pub fn add_group(&mut self, group: &str) {
-        if self.groups().iter().any(|g| g == group) {
+        self.add_groups(&[group.to_owned()]);
+    }
+
+    fn add_groups(&mut self, groups: &[String]) {
+        let mut new: HashSet<&str> = groups.iter().map(String::as_str).collect();
+        for g in self.all("CATEGORIES").flat_map(|(_, l)| cut(&l.value, ',')) {
+            if new.is_empty() {
+                return;
+            }
+            new.remove(group_name(g).as_ref());
+        }
+        let new: Vec<String> = groups
+            .iter()
+            .filter(|g| new.remove(g.as_str()))
+            .map(|g| escape(g))
+            .collect();
+        if new.is_empty() {
             return;
         }
+        let new = new.join(",");
         if let Some((at, _)) = self.first("CATEGORIES") {
             self.change(at, |l| {
                 if !l.value.trim().is_empty() {
                     l.value.push(',');
                 }
-                l.value.push_str(&escape(group));
+                l.value.push_str(&new);
             });
         } else {
-            self.add(Line::new("CATEGORIES", escape(group)));
+            self.add(Line::new("CATEGORIES", new));
         }
     }
 
     /// Takes `group` away, or names it `new`.
     pub fn swap_group(&mut self, group: &str, new: Option<&str>) {
-        let new = new.filter(|n| !self.groups().iter().any(|g| g == n));
+        let new = new.filter(|n| !self.in_group(n));
         let lines: Vec<(usize, String)> = self
             .all("CATEGORIES")
             .map(|(at, l)| (at, l.value.clone()))
             .collect();
         for (at, value) in lines {
-            let is_it = |g: &str| unescape(g).trim() == group;
+            let is_it = |g: &str| group_name(g) == group;
             if !cut(&value, ',').into_iter().any(is_it) {
                 continue;
             }
@@ -1094,6 +1356,7 @@ impl Card {
 
     /// Adds a person to a group, or takes them away.
     pub fn set_member(&mut self, uid: &str, on: bool) {
+        let uid = member_uid(uid);
         let found: Vec<usize> = MEMBERS
             .iter()
             .flat_map(|m| self.all(m))
@@ -1136,29 +1399,36 @@ impl Card {
         Some((Image::of(&bytes)?, bytes))
     }
 
-    /// Replaces the photo with one that was checked, or takes it away.
+    /// Replaces the photo shown with one that was checked, or takes all away.
     pub fn set_photo(&mut self, photo: Option<(Image, &[u8])>) {
-        let old: Vec<usize> = self.all("PHOTO").map(|(at, _)| at).collect();
-        for at in old {
-            self.remove(at);
-        }
-        if let Some((image, bytes)) = photo {
-            self.add(photo_line(
-                image.mime,
-                &STANDARD.encode(bytes),
-                self.is_v4(),
-            ));
+        let Some((image, bytes)) = photo else {
+            let old: Vec<usize> = self.all("PHOTO").map(|(at, _)| at).collect();
+            for at in old {
+                self.remove(at);
+            }
+            return;
+        };
+        let (data, v4) = (STANDARD.encode(bytes), self.is_v4());
+        let write = |l: &mut Line| {
+            l.params.clear();
+            set_data(l, image.mime, data, v4);
+        };
+        if let Some((at, _)) = self.first("PHOTO") {
+            self.change(at, write);
+        } else {
+            let mut line = Line::new("PHOTO", String::new());
+            write(&mut line);
+            self.add(line);
         }
     }
 
     /// The fields no form here shows, with their text when it can be read.
     pub fn others(&self) -> Vec<(String, Option<String>)> {
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
         for l in self.lines.iter().filter(|l| l.own && !l.gone) {
             let name = l.name.as_str();
-            let first = !seen.contains(&name);
-            seen.push(name);
+            let first = seen.insert(name);
             let shown = match name {
                 "FN" | "N" | "ORG" | "TITLE" | "NOTE" | "BDAY" | "PHOTO" => first,
                 "EMAIL" | "TEL" | "CATEGORIES" => true,
@@ -1187,67 +1457,91 @@ impl Card {
     /// Adds to this contact all that only `other` says.
     pub fn absorb(&mut self, other: &Self) {
         let v4 = self.is_v4();
-        let mut groups: Vec<(String, String)> = Vec::new();
-        let mut used: Vec<String> = self.lines.iter().filter_map(|l| l.group.clone()).collect();
+        let is_other = other.is_v4() != v4;
+        let labels = other.labels();
+        let mut mine: Vec<Said> = {
+            let labels = self.labels();
+            let own = self.lines.iter().filter(|l| l.own && !l.gone);
+            own.map(|l| Said::of(l, &labels)).collect()
+        };
+        let mut used: HashSet<String> = self
+            .lines
+            .iter()
+            .filter_map(|l| Some(l.group.as_ref()?.to_ascii_lowercase()))
+            .collect();
+        let mut next = 0_usize;
+        let mut free = || loop {
+            next += 1;
+            let group = format!("item{next}");
+            if used.insert(group.clone()) {
+                return group;
+            }
+        };
+        // The groups of the other one, and what they are called here.
+        let mut groups: HashMap<&str, String> = HashMap::new();
         for l in other.lines.iter().filter(|l| l.own && !l.gone) {
             let name = l.name.as_str();
             match name {
                 // Labels are kept with the line they are about.
                 "FN" | "N" | "CATEGORIES" | "NOTE" | "X-ABLABEL" | "X-ABADR" => continue,
                 _ if is_technical(name) || MEMBERS.contains(&name) => continue,
-                "PHOTO" if self.first("PHOTO").is_some() => continue,
                 // A contact has one of these only: another one goes in the note.
                 "BDAY" | "ANNIVERSARY" | "GENDER" if self.first(name).is_some() => continue,
                 _ => {}
             }
-            if self
-                .lines
-                .iter()
-                .any(|m| m.own && !m.gone && m.name == name && same(m, l))
-            {
-                continue;
-            }
             let mut new = l.clone();
-            if other.is_v4() != v4 {
+            if is_other {
                 convert(&mut new, v4);
             }
-            if let Some(old) = &l.group {
-                let label = |l: &&Line| {
-                    l.group.as_ref() == Some(old)
-                        && matches!(l.name.as_str(), "X-ABLABEL" | "X-ABADR")
-                };
-                let known = groups
-                    .iter()
-                    .find(|(o, _)| o == old)
-                    .map(|(_, n)| n.clone());
-                let fresh = known.is_none();
-                let group = known.unwrap_or_else(|| {
-                    let free = (1..=used.len() + 1)
-                        .map(|i| format!("item{i}"))
-                        .find(|g| !used.iter().any(|u| u.eq_ignore_ascii_case(g)));
-                    let free = free.unwrap_or_else(|| old.clone());
-                    used.push(free.clone());
-                    groups.push((old.clone(), free.clone()));
-                    free
+            let mut said = Said::of(&new, &labels);
+            let same: Vec<usize> = (0..mine.len()).filter(|i| mine[*i].is(&said)).collect();
+            let is_known = |i: &&usize| said.label.is_none() || mine[**i].label == said.label;
+            if let Some(&i) = same.iter().find(is_known) {
+                let m = &mut mine[i];
+                if m.kind == Kind::Other && m.label.is_none() && said.kind != Kind::Other {
+                    m.kind = said.kind;
+                    let at = m.at;
+                    self.set_kind(at, said.kind);
+                }
+                continue;
+            }
+            if let Some(i) = same.into_iter().find(|i| mine[*i].label.is_none()) {
+                let at = mine[i].at;
+                let group = self.lines.iter().find(|l| l.id == at);
+                let group = group.and_then(|l| l.group.clone()).unwrap_or_else(|| {
+                    let group = free();
+                    self.change(at, |l| l.group = Some(group.clone()));
+                    group
                 });
+                let label = l.group.as_deref().and_then(|g| labels.get(g));
+                if let Some(label) = label {
+                    self.add_to(&group, label);
+                }
+                mine[i].label = said.label;
+                continue;
+            }
+            if let Some(old) = l.group.as_deref() {
+                let known = groups.get(old).cloned();
+                let group = known.clone().unwrap_or_else(&mut free);
                 new.raw.clear();
                 new.group = Some(group.clone());
-                self.add(new);
-                if fresh {
-                    for l in other.lines.iter().filter(|l| l.own).filter(label) {
-                        let mut l = l.clone();
-                        l.raw.clear();
-                        l.group = Some(group.clone());
-                        self.add(l);
+                said.at = self.add(new);
+                if known.is_none() {
+                    for name in ["X-ABLABEL", "X-ABADR"] {
+                        for (_, l) in other.all(name) {
+                            if l.group.as_deref() == Some(old) {
+                                self.add_to(&group, l);
+                            }
+                        }
                     }
+                    groups.insert(old, group);
                 }
             } else {
-                self.add(new);
+                said.at = self.add(new);
             }
+            mine.push(said);
         }
-        for g in other.groups() {
-            self.add_group(&g);
-        }
+        self.add_groups(&other.groups());
         let mut note = self.note();
         let mut more = |text: String| {
             if !text.is_empty() && !note.contains(&text) {
@@ -1270,6 +1564,14 @@ impl Card {
         self.set_note(&note);
     }
 
+    /// Adds a copy of `line`, of another contact, to a group of this one.
+    fn add_to(&mut self, group: &str, line: &Line) {
+        let mut line = line.clone();
+        line.raw.clear();
+        line.group = Some(group.to_owned());
+        self.add(line);
+    }
+
     /// Names the contact with a name said whole.
     pub fn rename(&mut self, name: &str) {
         if self.full_name() != name {
@@ -1289,6 +1591,22 @@ impl Card {
             self.set("N", with_parts(";;;;", &[(0, &last), (1, &first)]));
         }
     }
+}
+
+/// The kind of a line, and the name that says more than it.
+fn named(line: &Line, labels: &HashMap<&str, &Line>) -> (Kind, Option<String>) {
+    let kind = line.kind();
+    let label = line.group.as_deref().and_then(|g| labels.get(g));
+    let label = label
+        .map(|l| label_name(&l.value))
+        .filter(|l| !l.is_empty());
+    label.map_or((kind, None), |l| match l.to_ascii_lowercase().as_str() {
+        "home" => (Kind::Home, None),
+        "work" => (Kind::Work, None),
+        "mobile" => (Kind::Mobile, None),
+        "other" => (Kind::Other, None),
+        _ => (kind, Some(l)),
+    })
 }
 
 fn has_prefix(value: &str, prefix: &str) -> bool {
@@ -1333,33 +1651,81 @@ fn photo_text(line: &Line) -> Option<&str> {
     (coded && !value.is_empty()).then_some(value)
 }
 
-fn photo_line(mime: &str, data: &str, v4: bool) -> Line {
-    if v4 {
-        return Line::new("PHOTO", format!("data:{mime};base64,{data}"));
+/// Data in a contact: its field, its type in version 3 and in version 4.
+const TYPES: [(&str, &str, &str); 4] = [
+    ("KEY", "PGP", "application/pgp-keys"),
+    ("KEY", "X509", "application/pkix-cert"),
+    ("SOUND", "WAVE", "audio/wav"),
+    ("SOUND", "WAV", "audio/wav"),
+];
+
+fn mime_of(line: &Line) -> String {
+    let kind = line.types().find(|t| !t.eq_ignore_ascii_case("pref"));
+    let kind = kind.unwrap_or_default().to_ascii_lowercase();
+    let known = TYPES
+        .iter()
+        .find(|(name, v3, _)| line.name == *name && v3.eq_ignore_ascii_case(&kind));
+    match (line.name.as_str(), kind.as_str()) {
+        _ if kind.contains('/') => kind,
+        _ if known.is_some() => known.map_or_else(String::new, |t| t.2.to_owned()),
+        ("PHOTO" | "LOGO", "" | "jpg") => "image/jpeg".to_owned(),
+        ("PHOTO" | "LOGO", _) => format!("image/{kind}"),
+        ("SOUND", k) if !k.is_empty() => format!("audio/{kind}"),
+        _ => "application/octet-stream".to_owned(),
     }
-    let kind = mime
-        .strip_prefix("image/")
-        .unwrap_or(mime)
-        .to_ascii_uppercase();
-    Line::new("PHOTO", data.to_owned())
-        .with("ENCODING", "b")
-        .with("TYPE", &kind)
 }
 
-/// Whether two lines of one name say the same.
-fn same(a: &Line, b: &Line) -> bool {
-    match a.name.as_str() {
-        "EMAIL" => {
-            text_of(a, "mailto:").map(|v| v.to_lowercase())
-                == text_of(b, "mailto:").map(|v| v.to_lowercase())
-        }
-        "TEL" => {
-            let number = |l: &Line| text_of(l, "tel:").unwrap_or_default();
-            same_number(&number(a), &number(b)) || a.value == b.value
-        }
-        _ => {
-            let said = |l: &Line| {
-                let mut parts: Vec<String> = components(&l.value)
+/// Writes data in `line`, as each version has it.
+fn set_data(line: &mut Line, mime: &str, data: String, v4: bool) {
+    for name in ["ENCODING", "TYPE", "VALUE"] {
+        line.drop_param(name);
+    }
+    if v4 {
+        line.value = format!("data:{mime};base64,{data}");
+        return;
+    }
+    line.value = data;
+    line.set_param("ENCODING", "b");
+    let known = TYPES.iter().find(|t| line.name == t.0 && mime == t.2);
+    let kind = known.map_or_else(
+        || {
+            let short = mime.strip_prefix("image/");
+            short
+                .or_else(|| mime.strip_prefix("audio/"))
+                .unwrap_or(mime)
+        },
+        |t| t.1,
+    );
+    if mime != "application/octet-stream" {
+        line.set_param("TYPE", &kind.to_ascii_uppercase());
+    }
+}
+
+/// What a line says, to find the same in another contact.
+struct Said {
+    at: usize,
+    name: String,
+    parts: Vec<String>,
+    /// What its parameters add.
+    more: Vec<String>,
+    kind: Kind,
+    label: Option<String>,
+}
+
+impl Said {
+    fn of(line: &Line, labels: &HashMap<&str, &Line>) -> Self {
+        let name = line.name.as_str();
+        let has_kind = matches!(name, "TEL" | "EMAIL" | "ADR");
+        let is_data = matches!(name, "PHOTO" | "LOGO" | "SOUND" | "KEY");
+        let parts = match name {
+            "TEL" => vec![text_of(line, "tel:").unwrap_or_default()],
+            "EMAIL" => vec![text_of(line, "mailto:").unwrap_or_default().to_lowercase()],
+            _ if is_data => {
+                let data = photo_text(line).unwrap_or(&line.value);
+                vec![data.split_whitespace().collect()]
+            }
+            _ => {
+                let mut parts: Vec<String> = components(&line.value)
                     .iter()
                     .map(|p| p.trim().to_lowercase())
                     .collect();
@@ -1367,9 +1733,43 @@ fn same(a: &Line, b: &Line) -> bool {
                     parts.pop();
                 }
                 parts
+            }
+        };
+        let mut more = Vec::new();
+        for p in line.params.iter().filter(|_| !is_data) {
+            let is_plain = match p.name.as_str() {
+                "PREF" | "PID" | "ALTID" | "VALUE" | "ENCODING" | "CHARSET" => true,
+                "TYPE" | "LABEL" => has_kind,
+                _ => false,
             };
-            said(a) == said(b)
+            if !is_plain {
+                let values = p.values.iter().flat_map(|v| v.split(','));
+                let values = values.take(MAX_PARTS).map(|v| v.trim().to_lowercase());
+                more.extend(
+                    values
+                        .filter(|v| v != "pref")
+                        .map(|v| format!("{}={v}", p.name)),
+                );
+            }
         }
+        more.sort_unstable();
+        let (kind, label) = named(line, labels);
+        Self {
+            at: line.id,
+            name: name.to_owned(),
+            parts,
+            more,
+            kind: if has_kind { kind } else { Kind::Other },
+            label,
+        }
+    }
+
+    /// Whether `other` says nothing new, but for its label.
+    fn is(&self, other: &Self) -> bool {
+        self.name == other.name
+            && (self.parts == other.parts
+                || self.name == "TEL" && same_number(&self.parts[0], &other.parts[0]))
+            && other.more.iter().all(|m| self.more.contains(m))
     }
 }
 
@@ -1385,24 +1785,15 @@ fn convert(line: &mut Line, v4: bool) {
     match line.name.as_str() {
         "PHOTO" | "LOGO" | "SOUND" | "KEY" => {
             let Some(data) = photo_text(line) else { return };
+            let data = data.to_owned();
             let mime = if has_prefix(&line.value, "data:") {
-                line.value[5..]
-                    .split([';', ','])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
+                let kind = line.value[5..].split([';', ',']).next();
+                kind.unwrap_or_default().to_owned()
             } else {
-                let kind = line.param("TYPE").unwrap_or("jpeg").to_ascii_lowercase();
-                if kind.contains('/') {
-                    kind
-                } else {
-                    format!("image/{kind}")
-                }
+                mime_of(line)
             };
-            let new = photo_line(&mime, data, v4);
             line.raw.clear();
-            line.params = new.params;
-            line.value = new.value;
+            set_data(line, &mime, data, v4);
         }
         "BDAY" => {
             if let Some(b) = read_birthday(line) {
@@ -1513,7 +1904,7 @@ BDAY:--0412\r\nRELATED;TYPE=friend:urn:uuid:hana-1\r\nEND:VCARD\r\n";
                 .map(|a| (Some(a.at), Some(a.kind), a.value))
                 .collect();
             c.set_addresses(&places);
-            c.set_names(&first, &last, &was, &auto);
+            c.set_names(&first, &last, None, &was, &auto);
             for g in c.groups() {
                 c.add_group(&g);
             }
@@ -1539,7 +1930,7 @@ BDAY:--0412\r\nRELATED;TYPE=friend:urn:uuid:hana-1\r\nEND:VCARD\r\n";
         assert_eq!((emails[0].kind, &emails[0].label), (Kind::Home, &None));
         assert_eq!(emails[1].label.as_deref(), Some("Shop"));
         let (was, auto) = (c.names(), c.nameless());
-        c.set_names("Hana", "Tern", &was, &auto);
+        c.set_names("Hana", "Tern", None, &was, &auto);
         c.set_org("Tern & Co");
         c.set_phones(&[(Some(c.phones()[0].at), None, "+44 7700 900999".into())]);
         let (new, gone) = diff(V3, &c);
@@ -1697,7 +2088,7 @@ BDAY:--0412\r\nRELATED;TYPE=friend:urn:uuid:hana-1\r\nEND:VCARD\r\n";
     fn new_contacts_are_whole() {
         let mut c = Card::new("u1");
         c.set_org("Acme, Inc.");
-        c.set_names("", "", &Default::default(), "");
+        c.set_names("", "", None, &Default::default(), "");
         let mut c = card(&c.text());
         assert_eq!(
             (c.name().as_str(), c.names()),
@@ -1706,9 +2097,9 @@ BDAY:--0412\r\nRELATED;TYPE=friend:urn:uuid:hana-1\r\nEND:VCARD\r\n";
         // Its name follows the company until it has one of its own.
         let (was, auto) = (c.names(), c.nameless());
         c.set_org("Acme");
-        c.set_names("", "", &was, &auto);
+        c.set_names("", "", None, &was, &auto);
         assert_eq!(c.name(), "Acme");
-        c.set_names("Ann", "", &was, &auto);
+        c.set_names("Ann", "", None, &was, &auto);
         assert_eq!(c.name(), "Ann");
         assert!(c.text().contains("\r\nN:;Ann;;;\r\n"));
     }
@@ -1817,7 +2208,7 @@ BDAY:--0412\r\nRELATED;TYPE=friend:urn:uuid:hana-1\r\nEND:VCARD\r\n";
                 if let Some(mut c) = Card::read(&closed) {
                     c.absorb(&card(V4));
                     let was = c.names();
-                    c.set_names("É", "\\", &was, "");
+                    c.set_names("É", "\\", None, &was, "");
                     let _ = (
                         c.addresses(),
                         c.birthday(),

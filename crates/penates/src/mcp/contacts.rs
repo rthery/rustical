@@ -513,6 +513,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
                 _ if !c.card.is_changed() => continue,
                 before => {
                     c.card.stamp();
+                    if !c.card.fits() {
+                        return Err(Why::Many);
+                    }
                     let object =
                         AddressObject::from_vcf(c.card.text()).map_err(|_| Why::Unreadable)?;
                     let new = tag(&object);
@@ -781,7 +784,7 @@ fn fill(card: &mut Card, save: &Save) -> Result<()> {
         Some(None) => card.set_photo(None),
         None => {}
     }
-    card.set_names(&first, &last, &was, &auto);
+    card.set_names(&first, &last, line(&save.shown)?.as_deref(), &was, &auto);
     if card.name().is_empty() {
         return Err(Why::Name);
     }
@@ -909,6 +912,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
             person,
             first,
             last,
+            own_name: card.own_name().map(|n| plain(&n)),
             departments: card.departments(),
             emails: texts(card.emails()),
             phones: texts(card.phones()),
@@ -926,15 +930,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         })
     }
 
-    async fn photo(&self, user: &User, contact: &Ref) -> Result<Photo> {
+    async fn photo(&self, user: &User, contact: &Ref, seen: &str) -> Result<Option<Photo>> {
         let p = self.principal(user).await?;
         let (_, object) = self.object(&p, contact).await?;
+        let tag = tag(&object);
+        if tag == seen {
+            return Ok(None);
+        }
         let card = Card::read(object.get_vcf()).ok_or(Why::Unreadable)?;
         let (image, bytes) = card.photo().ok_or(Why::Gone)?;
-        Ok(Photo {
+        Ok(Some(Photo {
             mime: image.mime,
+            tag,
             bytes,
-        })
+        }))
     }
 
     async fn save(&self, user: &User, save: Save) -> Result<Done> {
@@ -1026,23 +1035,27 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         let p = self.principal(user).await?;
         let mut edits = Vec::with_capacity(steps.len());
         for (at, back) in steps {
-            let edit = match back {
+            let (before, version) = match back {
                 Back::Restore => {
                     // The person may have left the group since.
                     self.book(&p, &at.book).await?;
-                    Edit::Restore
+                    edits.push(edit_of(&at, Edit::Restore)?);
+                    continue;
                 }
-                Back::Trash(version) | Back::Replace(_, version)
-                    if tag(&self.object(&p, &at).await?.1) != version =>
-                {
-                    return Err(Why::Changed);
-                }
-                Back::Trash(_) => Edit::Trash {
-                    old: self.object(&p, &at).await?.1.get_vcf().to_owned(),
-                },
-                Back::Replace(before, _) => Edit::Replace {
-                    old: self.object(&p, &at).await?.1.get_vcf().to_owned(),
-                    object: AddressObject::from_vcf(before).map_err(|_| Why::Unreadable)?,
+                Back::Trash(version) => (None, version),
+                Back::Replace(before, version) => (Some(before), version),
+            };
+            // Read once: what is checked is what the change is made on.
+            let object = self.object(&p, &at).await?.1;
+            if tag(&object) != version {
+                return Err(Why::Changed);
+            }
+            let old = object.get_vcf().to_owned();
+            let edit = match before {
+                None => Edit::Trash { old },
+                Some(text) => Edit::Replace {
+                    object: AddressObject::from_vcf(text).map_err(|_| Why::Unreadable)?,
+                    old,
                 },
             };
             edits.push(edit_of(&at, edit)?);
@@ -1293,6 +1306,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
                 out.unreadable += 1;
                 continue;
             };
+            card.modernize();
             let id = uuid::Uuid::new_v4().to_string();
             if let Some(uid) = card.uid() {
                 if !uids.insert(uid) {
@@ -1460,6 +1474,9 @@ fn cards(vcf: &str) -> impl Iterator<Item = &str> {
         None
     })
 }
+
+#[cfg(test)]
+mod edits;
 
 #[cfg(test)]
 mod tests {

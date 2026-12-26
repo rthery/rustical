@@ -641,12 +641,25 @@ async fn a_photo_is_only_ever_a_picture() {
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
     assert!(policy.contains("default-src 'none'"), "{policy}");
-    assert!(
-        headers[header::CACHE_CONTROL]
-            .to_str()
-            .unwrap()
-            .starts_with("private")
-    );
+    // Asked again each time, so that a session that ended shows it no more.
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+    let version = headers[header::ETAG].clone();
+    let again = |cookie: String, version: axum::http::HeaderValue| {
+        let req = Request::get(format!("{HOME}/photo?c=ann%2Fcontacts&o=hana"))
+            .header(header::HOST, "127.0.0.1:7105")
+            .header(header::COOKIE, cookie)
+            .header(header::IF_NONE_MATCH, version);
+        send(a, req.body(Body::empty()).unwrap())
+    };
+    let res = again(ann.cookie.clone(), version.clone()).await;
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-cache");
+    assert_eq!(body_text(res).await, "");
+    let res = again("penates_session=none".into(), version.clone()).await;
+    assert!(res.status().is_redirection() || res.status().is_client_error());
+    ann.save("hana", json!({"job": "Baker"})).await;
+    let res = again(ann.cookie.clone(), version).await;
+    assert_eq!(res.status(), StatusCode::OK);
 
     for (id, photo) in [
         (
@@ -829,4 +842,86 @@ async fn the_pages_say_which_words_were_searched() {
         let text = search(q).await;
         assert!(text.contains("is what “dentist” finds"), "{q}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_never_writes_over_a_phone() {
+    let ann = Ann::new().await;
+    let phone = vcf("karl-uid", "FN:Karl from the phone");
+    for round in 0..150 {
+        let was = vcf("karl-uid", &format!("FN:Karl {round}"));
+        ann.ctx.card("ann/contacts", "karl", was).await;
+        let answer = ann.save("karl", json!({"job": "Baker"})).await;
+        // At another point of the undo each time.
+        let write = async {
+            tokio::time::sleep(std::time::Duration::from_micros(round * 20)).await;
+            ann.ctx.card("ann/contacts", "karl", phone.clone()).await;
+        };
+        let (undone, ()) = tokio::join!(ann.undo(&answer), write);
+        assert_eq!(ann.text("karl").await, phone, "round {round}, {undone}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_given_on_a_phone_is_shown_and_stays() {
+    let ann = Ann::new().await;
+    let fields = "N:Martin;Claire;;;\r\nFN:Mum\r\nADR:PO Box 12;;;;;;";
+    ann.ctx
+        .card("ann/contacts", "mum", vcf("mum-uid", fields))
+        .await;
+    let form = ann.page("/edit?c=ann%2Fcontacts&o=mum").await;
+    assert!(form.contains(r#"name="shown" value="Mum""#));
+    assert!(form.contains("PO Box 12"));
+    let form = ann.page("/edit?c=ann%2Fcontacts&o=hana").await;
+    assert!(form.contains(r#"name="shown" value="""#));
+    ann.save("mum", json!({"last": "Durand"})).await;
+    let text = ann.text("mum").await;
+    assert!(text.contains("N:Durand;Claire;;;\r\nFN:Mum\r\n"), "{text}");
+    ann.save("mum", json!({"shown": "Mama"})).await;
+    assert!(ann.text("mum").await.contains("FN:Mama\r\n"));
+    ann.save("mum", json!({"shown": ""})).await;
+    assert!(ann.text("mum").await.contains("FN:Claire Durand\r\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_an_older_phone_is_imported() {
+    let ann = Ann::new().await;
+    let file = "BEGIN:VCARD\r\nVERSION:2.1\r\n\
+N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;\r\n\
+TEL;CELL:+44 7700 900155\r\nNOTE;ENCODING=QUOTED-PRINTABLE:one=\r\n two\r\nEND:VCARD\r\n";
+    let path = "import?b=ann%2Fcontacts";
+    let res = post_from(&ann.ctx.app, &ann.cookie, ORIGIN, path, file.into()).await;
+    let answer: Value = serde_json::from_str(&body_text(res).await).unwrap();
+    assert_eq!(answer["added"], json!(1), "{answer}");
+    let text = ann.text(&ann.ctx.new_one(&["hana", "karl"]).await).await;
+    for line in [
+        "VERSION:3.0",
+        "N:Müller;Jörg;;;",
+        "FN:Jörg Müller",
+        "TEL;TYPE=CELL:+44 7700 900155",
+        "NOTE:one two",
+    ] {
+        assert!(text.contains(&format!("{line}\r\n")), "{line} in {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_whose_id_is_a_uri_keeps_its_groups() {
+    let ann = Ann::new().await;
+    let book = "ann/contacts";
+    let one = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:kim-1\r\nFN:Kim\r\nEND:VCARD\r\n";
+    ann.ctx.card(book, "kim", one.into()).await;
+    let group = "FN:Climbing\r\nX-ADDRESSBOOKSERVER-KIND:group\r\n\
+X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:kim-1";
+    ann.ctx.card(book, "group", vcf("g-1", group)).await;
+    let page = ann.page("/contact?c=ann%2Fcontacts&o=kim").await;
+    assert!(page.contains("Climbing"));
+    let body = json!({"pairs": [{
+        "one": at("karl"), "one_tag": ann.tag(book, "karl").await,
+        "two": at("kim"), "two_tag": ann.tag(book, "kim").await, "second_name": false,
+    }]});
+    ann.done("merge", body).await;
+    let text = ann.text("group").await;
+    assert!(text.contains("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:karl-uid\r\n"));
+    assert!(!text.contains("kim-1"), "{text}");
 }

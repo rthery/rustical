@@ -24,6 +24,7 @@ struct Form {
     person: Option<Person>,
     first: String,
     last: String,
+    own_name: Option<String>,
     org: String,
     job: String,
     emails: Vec<Item<String>>,
@@ -99,6 +100,7 @@ pub async fn edit(shell: Shell, by: Signed, Query(q): Query<ContactQuery>) -> Re
     let form = Form {
         first: d.first,
         last: d.last,
+        own_name: d.own_name,
         org: d.person.org.clone(),
         job: d.person.job.clone(),
         emails: d.emails,
@@ -198,6 +200,22 @@ fn address(l: Lang, i: Option<&Item<Address>>) -> Markup {
 }
 
 impl Form {
+    /// The name in the lists, empty while it is made of the first and last name.
+    fn shown(&self, l: Lang) -> Markup {
+        let name = self.own_name.as_deref().unwrap_or_default();
+        let label = t(
+            l,
+            "Shown as: first and last name",
+            "Affiché : prénom et nom",
+        );
+        html! {
+            div class="fshown" {
+                (field("shown", name, label))
+                @if !name.is_empty() { p class="muted small" { (t(l, "The name shown in the lists. Empty it to show the first and last name.", "Le nom affiché dans les listes. Vide-le pour afficher le prénom et le nom.")) } }
+            }
+        }
+    }
+
     fn birthday_field(&self, l: Lang) -> Markup {
         let b = self.birthday;
         let (day, month, year) = (
@@ -280,7 +298,7 @@ impl Form {
                         }
                     }
                     div class="form__main" {
-                        div class="frow" { (icon("user")) div class="fcol fcol--2" { (field("first", &self.first, t(l, "First name", "Prénom"))) (field("last", &self.last, t(l, "Last name", "Nom"))) } }
+                        div class="frow" { (icon("user")) div class="fcol fcol--2" { (field("first", &self.first, t(l, "First name", "Prénom"))) (field("last", &self.last, t(l, "Last name", "Nom"))) (self.shown(l)) } }
                         div class="frow" { (icon("building")) div class="fcol fcol--2" { (field("org", &self.org, t(l, "Company", "Société"))) (field("job", &self.job, t(l, "Job", "Métier"))) } }
                         div class="frow" {
                             (icon("mail"))

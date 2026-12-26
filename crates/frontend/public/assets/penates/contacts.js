@@ -159,7 +159,7 @@
   function read(form) {
     const f = form.elements;
     const now = { birthday: birthdayOf(f), groups: chips(form), book: f.book.value };
-    for (const n of ["first", "last", "org", "job", "note"]) if (!f[n].disabled) now[n] = f[n].value;
+    for (const n of ["first", "last", "shown", "org", "job", "note"]) if (!f[n].disabled) now[n] = f[n].value;
     for (const n of LINES) now[n] = linesOf(form, n);
     return now;
   }
@@ -177,9 +177,10 @@
     const now = read(form);
     const old = form.dataset.contact && JSON.parse(form.dataset.contact);
     const body = old ? { contact: old, tag: form.dataset.tag } : { book: now.book };
-    // Only what changed is sent, so that the rest is left alone.
+    // Only what changed is sent, so that the rest is left alone. A line that was there is sent
+    // even when it looks empty: it can hold what the form doesn't show.
     for (const [n, value] of Object.entries(now)) if (JSON.stringify(value) !== JSON.stringify(form.was[n])) body[n] = value;
-    for (const n of LINES) if (body[n]) body[n] = body[n].filter((l) => !isEmpty(l));
+    for (const n of LINES) if (body[n]) body[n] = body[n].filter((l) => l.at !== undefined || !isEmpty(l));
     if (!old) for (const n of ["first", "emails", "phones", "groups"]) body[n] ??= LINES.includes(n) ? now[n].filter((l) => !isEmpty(l)) : now[n];
     if (!old) body.last ??= now.last;
     if (body.birthday) {
