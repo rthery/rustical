@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta,
 use chrono_tz::Tz;
 use penates_core::auth::McpCaller;
 use penates_core::mcp::ToolError;
+use penates_core::words::Query;
 use rusqlite::{OptionalExtension, params};
 use rustical_ical::CalendarObject;
 use rustical_store::auth::{AuthenticationProvider, Principal};
@@ -21,12 +22,12 @@ use rustical_store::{
 };
 use serde_json::{Value, json};
 
+use super::meaning::{Texts, find};
 use super::series::{At, Change, Form, Rule, Series, nth_weekday, reminders};
 use super::{
     MAX_EVENT_DAYS, MAX_OCCURRENCES, MAX_TEXT, MAX_TITLE, PRODID, Span, Tools, When, calendar_id,
-    event_haystack, generate, holds_events, import_event, invitations, is_emoji, is_invisible,
-    is_recurring, line, prop, raw_prop, rrule_arg, span, stamp, text, text_matches, value_tz,
-    words,
+    event_texts, generate, holds_events, import_event, invitations, is_emoji, is_invisible,
+    is_recurring, line, prop, raw_prop, rrule_arg, span, stamp, text, value_tz,
 };
 use crate::Penates;
 use crate::agenda::{
@@ -395,39 +396,58 @@ fn between(
     out
 }
 
+/// What the search page reads of an event.
+fn texts(ev: &IcalEvent) -> Texts {
+    let mut out = event_texts(ev);
+    for l in ev.get_named_content_line("ATTENDEE") {
+        if let Some(name) = l.params.get_param("CN") {
+            out.name(name);
+        }
+        let address = l
+            .value
+            .get(..7)
+            .filter(|s| s.eq_ignore_ascii_case("mailto:"));
+        out.address(&l.value[address.map_or(0, str::len)..]);
+    }
+    out
+}
+
 /// The dates of the events that hold the words: of a series, the nearest one.
 fn matching(
     objects: &Objects,
-    words: &[String],
+    query: &Query,
     today: NaiveDate,
     past: bool,
     zone: Tz,
     me: Option<&str>,
 ) -> Dates {
-    let until = Instant::now() + MAX_WORK;
     let now = midnight(today, zone);
     let (from, to) = if past {
         (now - TimeDelta::days(SEARCH_DAYS), now)
     } else {
         (now, now + TimeDelta::days(SEARCH_DAYS))
     };
-    let mut out = Dates::default();
+    let events = objects.iter().flat_map(|(_, _, _, objects)| objects);
+    let all: Vec<Texts> = events
+        .filter_map(|(_, object)| event(object))
+        .flat_map(|(master, overrides)| std::iter::once(master).chain(overrides))
+        .map(texts)
+        .collect();
+    let (meant, how) = find(query, all.iter());
+    drop(all);
+    let mut out = Dates {
+        how,
+        ..Dates::default()
+    };
+    let Some(meant) = meant else {
+        return out;
+    };
+    let until = Instant::now() + MAX_WORK;
+    let holds = |ev: &IcalEvent| meant.fit(&texts(ev)).is_some();
     for (index, _, _, objects) in objects {
         for (id, object) in objects {
             let Some((master, overrides)) = event(object) else {
                 continue;
-            };
-            let holds = |ev: &IcalEvent| {
-                let mut hay = event_haystack(ev);
-                for l in ev.get_named_content_line("ATTENDEE") {
-                    hay.push_str(&l.value.to_lowercase());
-                    hay.push('\n');
-                    if let Some(name) = l.params.get_param("CN") {
-                        hay.push_str(&name.to_lowercase());
-                        hay.push('\n');
-                    }
-                }
-                text_matches(words, &hay)
             };
             if !holds(master) && !overrides.iter().any(holds) {
                 continue;
@@ -1589,11 +1609,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
     }
 
     async fn search(&self, user: &User, cals: &[Cal], search: Search) -> Result<Dates> {
-        let words = words(&search.words).map_err(|_| Why::Text)?;
+        let query = Query::new(&search.words);
         let p = self.principal(user).await?;
         let zone = self.zone_of(&p).await?;
         let today = Utc::now().with_timezone(&zone).date_naive();
-        let query = if search.past {
+        let range = if search.past {
             CalendarQuery {
                 time_start: None,
                 time_end: Some(today),
@@ -1605,13 +1625,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
             }
         };
         let objects = self
-            .objects(&p, cals, query, |c| {
+            .objects(&p, cals, range, |c| {
                 search.cal.as_ref().is_none_or(|wanted| *wanted == c.id)
             })
             .await?;
         let me = self.me(user.id).await;
         tokio::task::spawn_blocking(move || {
-            matching(&objects, &words, today, search.past, zone, me.as_deref())
+            matching(&objects, &query, today, search.past, zone, me.as_deref())
         })
         .await
         .map_err(database)

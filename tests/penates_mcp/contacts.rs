@@ -255,7 +255,7 @@ async fn a_member_sees_and_changes_only_what_is_shared_with_them() {
     ctx.card("cyd/family", "sue", vcf("t", "FN:Shared Sue"))
         .await;
 
-    for path in ["", "?q=s", "/pick", "/doubles", "/export"] {
+    for path in ["", "?q=su", "/pick", "/doubles", "/export"] {
         let text = ann.page(path).await;
         assert!(!text.contains("Secret Sam"), "{path}");
         assert!(path == "/doubles" || text.contains("Shared Sue"), "{path}");
@@ -778,4 +778,55 @@ async fn vesta_changes_a_contact_without_losing_the_rest() {
         lines
     };
     assert_eq!(sorted(&text), sorted(&expected));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pages_say_which_words_were_searched() {
+    let ann = Ann::new().await;
+    let ctx = &ann.ctx;
+    let books = ctx.addressbook("ann", "found");
+    books.await;
+    let card = |uid: &str, fields: &str| vcf(uid, fields);
+    let zoe = "FN:Zoé Martin\r\nTEL:+33 6 12 34 56 78\r\nNICKNAME:Zouzou\r\nCATEGORIES:Choir";
+    ctx.card("ann/found", "z", card("z", zoe)).await;
+    let martine = card("m", "FN:Aline Durand\r\nORG:Martinet");
+    ctx.card("ann/found", "m", martine).await;
+    for q in ["zoe", "zouzou", "choir", "0612345678", "martin%20zo"] {
+        let text = ann.page(&format!("?q={q}")).await;
+        assert!(text.contains("Zoé Martin"), "{q}");
+        assert!(!text.contains("Nothing for"), "{q}");
+    }
+    let text = ann.page("?q=martin").await;
+    let at = |name: &str| text.find(&format!(">{name}<")).expect(name);
+    assert!(at("Zoé Martin") < at("Aline Durand"), "whole words first");
+    let text = ann.page("?q=zouzuo").await;
+    assert!(text.contains("Zoé Martin") && text.contains("Nothing for “zouzuo”"));
+    let text = ann.page("?q=nobodyhere").await;
+    assert!(text.contains("Nobody found") && !text.contains("Nothing for"));
+
+    let event = format!(
+        "DTSTART;VALUE=DATE:{}\r\nSUMMARY:Dentist\r\nATTENDEE;CN=Hana Lee:mailto:hana@example.net",
+        crate::day(2).0
+    );
+    ctx.calendar("ann", "found", None).await;
+    ctx.event("ann", "found", "d", &event).await;
+    let search = async |q: &str| {
+        let req = Request::get(format!("/frontend/agenda/search?q={q}"))
+            .header(header::HOST, "127.0.0.1:7105")
+            .header(header::COOKIE, &ann.cookie)
+            .body(Body::empty())
+            .unwrap();
+        body_text(send(&ctx.app, req).await).await
+    };
+    for q in ["dentist", "the%20dentist", "hana", "hana@example.net"] {
+        let text = search(q).await;
+        assert!(
+            text.contains("Dentist") && !text.contains("Nothing for"),
+            "{q}"
+        );
+    }
+    for q in ["dentsit", "dentist%20tomorrow"] {
+        let text = search(q).await;
+        assert!(text.contains("is what “dentist” finds"), "{q}");
+    }
 }

@@ -6,7 +6,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use http::{HeaderValue, header};
 use maud::{Html as Markup, html};
 use penates_ui::Lang;
-use rustical_penates::agenda::Search;
+use rustical_penates::agenda::{How, Search};
 use rustical_penates::contacts::{Birthday, Detail, Item, Kind, Other, Ref, Why};
 use serde::Deserialize;
 
@@ -278,7 +278,12 @@ pub async fn with(shell: Shell, by: Signed, Query(q): Query<ContactQuery>) -> Re
                 cal: None,
                 past: false,
             };
-            for d in by.agenda.search(&by.user, &cals, search).await?.list {
+            let found = by.agenda.search(&by.user, &cals, search).await?;
+            // Other words are somebody else.
+            if found.how != How::Typed {
+                continue;
+            }
+            for d in found.list {
                 // The birthday is on the page already.
                 if !cals[d.cal].birthdays
                     && !all.iter().any(|a: &rustical_penates::agenda::Date| {

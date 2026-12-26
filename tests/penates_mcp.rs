@@ -1060,7 +1060,7 @@ async fn contacts_create_search_get_update() {
     );
     assert_eq!(
         names(&ok(a, "ann", "contacts_search", json!({"query": "0123456789"})).await),
-        Vec::<String>::new()
+        ["Marie Curie"]
     );
     assert_eq!(
         names(&ok(a, "ann", "contacts_search", json!({"query": "4567"})).await),
@@ -3160,6 +3160,10 @@ async fn a_title_from_outside_hides_nothing() {
 
 impl Ctx {
     async fn search(&self, user_id: i64, query: &str) -> Vec<Hit> {
+        self.hits(user_id, query).await.hits
+    }
+
+    async fn hits(&self, user_id: i64, query: &str) -> Hits {
         let push = Push::Search(Ask {
             user_id,
             query: query.into(),
@@ -3171,7 +3175,7 @@ impl Ctx {
             Reply::Ok(found) => {
                 assert_eq!(found.more, "");
                 assert!(found.hits.iter().all(|h| h.path.is_empty()));
-                found.hits
+                found
             }
             Reply::Error(e) => panic!("{e}"),
         }
@@ -3400,14 +3404,7 @@ async fn only_what_was_written_in_an_event_or_a_contact_is_searched() {
             "{query}"
         );
     }
-    for query in [
-        "vevent",
-        "summary",
-        "lunch-uid",
-        "reminder",
-        "b:c",
-        "lunch dinner",
-    ] {
+    for query in ["vevent", "summary", "uid", "reminder", "b:c"] {
         assert!(ctx.search(1, query).await.is_empty(), "{query}");
     }
 
@@ -3443,8 +3440,70 @@ async fn only_what_was_written_in_an_event_or_a_contact_is_searched() {
     ] {
         assert!(ctx.search(1, query).await.is_empty(), "{query}");
     }
-    let many = format!("{}nowhere", "zoe ".repeat(10));
+    let many = format!("{}nowhere", "zoe ".repeat(40));
     assert_eq!(ctx.search(1, &many).await.len(), 1, "the first words count");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_says_when_it_is_for_other_words() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    ok(a, "ann", "calendars_list", json!({})).await;
+    ok(a, "bob", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.calendar("bob", "own", None).await;
+    ctx.addressbook("ann", "people").await;
+    ctx.addressbook("bob", "people").await;
+    let event = |title: &str| format!("DTSTART:{}T100000Z\r\nSUMMARY:{title}", day(2).0);
+    ctx.event("ann", "home", "d", &event("Dentist, Lyon")).await;
+    ctx.event("bob", "own", "s", &event("Surprise")).await;
+    let zoe = "FN:Zoé Martin\r\nTEL:+33 6 12 34 56 78";
+    ctx.contact("ann", "people", "z", zoe).await;
+    ctx.contact("bob", "people", "g", "FN:Gabriel Garnier")
+        .await;
+
+    for (typed, title, instead, partial) in [
+        ("dentist lyon", "Dentist, Lyon", "", false),
+        ("dentsit", "Dentist, Lyon", "dentist", false),
+        ("dentist tomorrow", "Dentist, Lyon", "dentist", true),
+        ("martin zoe", "Zoé Martin", "", false),
+        ("0612345678", "Zoé Martin", "", false),
+        ("mratin", "Zoé Martin", "martin", false),
+    ] {
+        let found = ctx.hits(1, typed).await;
+        let titles: Vec<&str> = found.hits.iter().map(|h| &*h.title).collect();
+        assert_eq!(
+            (titles, &*found.instead, found.partial, found.cut),
+            (vec![title], instead, partial, false),
+            "{typed}"
+        );
+    }
+    // A mistake is never corrected into what somebody else wrote.
+    for typed in ["surprize", "gabriell"] {
+        assert_eq!(ctx.hits(1, typed).await, Hits::default(), "{typed}");
+    }
+
+    for (tool, list, typed, word) in [
+        ("events_search", "events", "dentsit", Some("dentist")),
+        (
+            "events_search",
+            "events",
+            "dentist tomorrow",
+            Some("dentist"),
+        ),
+        ("events_search", "events", "the dentist", None),
+        ("events_search", "events", "surprize", None),
+        ("contacts_search", "contacts", "mratin", Some("martin")),
+        ("contacts_search", "contacts", "zo", None),
+        ("contacts_search", "contacts", "gabriell", None),
+    ] {
+        let found = ok(a, "ann", tool, json!({"query": typed})).await;
+        let n = usize::from(["the dentist", "zo"].contains(&typed));
+        assert_eq!(found[list].as_array().unwrap().len(), n, "{typed}");
+        let note = found["search_note"].as_str();
+        assert_eq!(note.is_some(), word.is_some(), "{typed}");
+        assert!(note.unwrap_or_default().contains(word.unwrap_or_default()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3510,4 +3569,73 @@ async fn an_answer_about_an_event_from_outside_says_so() {
         (&got["title"], &got["description"]),
         (&json!("“Own”"), &json!("“Mine”"))
     );
+}
+
+/// `cargo test --release --test penates_mcp slow_searches -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "timing"]
+async fn slow_searches() {
+    let ctx = setup().await;
+    let a = &ctx.app;
+    ok(a, "ann", "calendars_list", json!({})).await;
+    ctx.calendar("ann", "home", None).await;
+    ctx.addressbook("ann", "people").await;
+    let some = |n: usize| {
+        const PARTS: [&str; 16] = [
+            "ba", "re", "mi", "lo", "tu", "fen", "gar", "dis", "po", "ka", "ne", "vol", "sa", "ri",
+            "cho", "tem",
+        ];
+        let n = n.wrapping_mul(2_654_435_761) >> 7;
+        format!(
+            "{}{}{}",
+            PARTS[n & 15],
+            PARTS[n >> 4 & 15],
+            PARTS[n >> 8 & 15]
+        )
+    };
+    let words = |from: usize, n: usize| (from..from + n).map(some).collect::<Vec<_>>().join(" ");
+    for i in 0..10_000 {
+        let fields = format!(
+            "DTSTART:{}T100000Z\r\nSUMMARY:{}\r\nLOCATION:{}\r\nDESCRIPTION:{}",
+            day((i % 4000) - 3000).0,
+            words(i as usize, 4),
+            words(i as usize * 3, 3),
+            words(i as usize * 7, 60)
+        );
+        ctx.event("ann", "home", &format!("e{i}"), &fields).await;
+    }
+    for i in 0..2_000 {
+        let fields = format!(
+            "FN:{}\r\nEMAIL:{}@example.net",
+            words(i * 5, 2),
+            some(i * 11)
+        );
+        ctx.contact("ann", "people", &format!("c{i}"), &fields)
+            .await;
+    }
+    let long = words(3, 8);
+    for query in [
+        "baremi",
+        "baremo",
+        "nowhere at all",
+        "zzzzzz",
+        "brmi lutu fengra",
+        "ba re mi lo tu fe ga di",
+        "xxbare yygarmi zzpolo wwsari",
+        &long,
+    ] {
+        let start = std::time::Instant::now();
+        let hits = ctx.hits(1, query).await;
+        let atrium = start.elapsed();
+        let start = std::time::Instant::now();
+        ok(a, "ann", "events_search", json!({"query": query})).await;
+        println!(
+            "{atrium:?} Atrium, {:?} Vesta: {query}, {} rows, {:?}, cut {}",
+            start.elapsed(),
+            hits.hits.len(),
+            hits.instead,
+            hits.cut
+        );
+        assert!(atrium.as_millis() < 1500, "{query}");
+    }
 }

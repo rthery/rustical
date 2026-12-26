@@ -8,7 +8,8 @@ use axum::{
 use http::HeaderMap;
 use maud::{Html as Markup, html};
 use penates_ui::Lang;
-use rustical_penates::agenda::{Cal, ICONS, Invitation, Search, Shade, Why};
+use penates_ui::components::{search_cut, searched_instead};
+use rustical_penates::agenda::{Cal, How, ICONS, Invitation, Search, Shade, Why};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -117,8 +118,10 @@ pub async fn search(
                 }
                 @match &found {
                     None => p class="muted" { (t(l, "Looks in titles, places, notes and guests.", "Cherche dans les titres, les lieux, les notes et les invités.")) },
+                    Some(found) if found.how == How::Cut => (search_cut(l)),
                     Some(found) if found.list.is_empty() => (empty("search", t(l, "Nothing found. Try another word, or the other period.", "Rien trouvé. Essaie un autre mot, ou l'autre période."), &html! {})),
                     Some(found) => {
+                        (searched_instead(l, words, found.how.instead()))
                         @if found.more { p class="muted small" { (t(l, "Only the first ones are shown.", "Seuls les premiers sont affichés.")) } }
                         (grid::by_day(&ctx, &found.list, None))
                     },

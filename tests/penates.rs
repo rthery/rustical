@@ -73,6 +73,7 @@ fn fake_atrium_with(dir: &Path, state: Arc<Mutex<UserState>>) -> tokio::task::Jo
                 }
                 AtriumRequest::Services { .. } => {
                     let list = ["atrium", "diarium"].map(|id| ServiceLink {
+                        speaks: Vec::new(),
                         id: id.to_owned(),
                         name: id.to_owned(),
                         url: format!("https://{id}.test/"),

@@ -3,7 +3,8 @@
 use axum::extract::Query;
 use axum::response::Response;
 use maud::{Html as Markup, html};
-use rustical_penates::contacts::Person;
+use penates_ui::components::{search_cut, searched_instead};
+use rustical_penates::contacts::{How, Person};
 use serde::Deserialize;
 
 use super::super::{icon, t};
@@ -142,7 +143,7 @@ pub async fn contacts(shell: Shell, by: Signed, Query(q): Query<ListQuery>) -> R
         Err(e) => return failed(&shell, &by, e),
     };
     let l = ctx.l;
-    if let Some(found) = found {
+    if let Some((found, how)) = found {
         let list: Vec<&Person> = found.iter().collect();
         let title = format!("{} {query}", t(l, "Results for", "Résultats pour"));
         let named = format!("{HOME}/new?name={}", safe(query));
@@ -150,7 +151,10 @@ pub async fn contacts(shell: Shell, by: Signed, Query(q): Query<ListQuery>) -> R
             (find_on_phone(&ctx, query))
             (head(&title, &people_count(l, list.len()), &html! {}))
             div class="scroll pad plist" {
-                @if list.is_empty() {
+                (searched_instead(l, query, how.instead()))
+                @if how == How::Cut {
+                    (search_cut(l))
+                } @else if list.is_empty() {
                     (state("search", t(l, "Nobody found", "Personne"), t(l, "The search looks in names, companies, addresses, numbers and groups.", "La recherche regarde les noms, les sociétés, les adresses, les numéros et les groupes."), &html! {
                         a class="btn btn--primary" href=(named) { (icon("user-plus")) (t(l, "Create", "Créer")) " “" (query) "”" }
                     }))

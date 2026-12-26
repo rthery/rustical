@@ -8,6 +8,7 @@ use penates_ui::Lang;
 use serde::{Deserialize, Serialize};
 
 pub use penates_core::auth::User;
+pub use penates_core::words::How;
 
 /// The calendars as the pages use them, put in the extensions of their requests.
 pub type Shared = Arc<dyn Agenda>;
@@ -344,6 +345,8 @@ impl Date {
 pub struct Dates {
     pub list: Vec<Date>,
     pub more: bool,
+    /// Of a search: the words these are for.
+    pub how: How,
 }
 
 /// Which event, and which date of it.

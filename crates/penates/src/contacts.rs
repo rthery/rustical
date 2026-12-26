@@ -7,6 +7,7 @@ use penates_ui::Lang;
 use serde::{Deserialize, Serialize};
 
 pub use penates_core::auth::User;
+pub use penates_core::words::How;
 
 /// The address books as the pages use them, put in the extensions of their requests.
 pub type Shared = Arc<dyn Contacts>;
@@ -388,7 +389,8 @@ pub trait Contacts: Send + Sync {
     async fn set_prefs(&self, user: &User, prefs: Prefs) -> Result<()>;
     async fn people(&self, user: &User) -> Result<People>;
     /// The people of [`Contacts::people`] who match.
-    async fn search(&self, user: &User, query: &str) -> Result<Vec<Person>>;
+    /// The best first, and the words they are for.
+    async fn search(&self, user: &User, query: &str) -> Result<(Vec<Person>, How)>;
     async fn open(&self, user: &User, contact: &Ref) -> Result<Detail>;
     async fn photo(&self, user: &User, contact: &Ref) -> Result<Photo>;
     async fn save(&self, user: &User, save: Save) -> Result<Done>;

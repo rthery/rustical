@@ -1,5 +1,5 @@
 //! Events and contacts for Atrium's search page, with the access rules and the matching of
-//! the MCP tools. Only the objects whose text holds the words are parsed. See Lific
+//! the MCP tools. Only the events that hold the words are parsed. See Lific
 //! PEN-DOC-11.
 
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use caldata::{CalendarInnerData, IcalEvent};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
 use penates_core::search::{Ask, Hit, Hits, Kind, MAX_HITS};
 use penates_core::text::is_hidden;
+use penates_core::words::{How, Query};
 use penates_ui::i18n::Lang;
 use rusqlite::{Connection, OptionalExtension, params};
 use rustical_ical::CalendarObject;
@@ -19,17 +20,20 @@ use rustical_store::{
 };
 use tokio::sync::Semaphore;
 
+use super::meaning::{Meant, Texts, find};
 use super::{
-    MAX_OCCURRENCES, MAX_WORDS, Span, Tools, base_name, contact_matches, contact_summary,
-    event_haystack, parse_lines, prop, span, text_matches, unescape, value_tz, words,
+    MAX_OCCURRENCES, Span, Tools, base_name, contact_summary, contact_texts, event_texts,
+    parse_lines, prop, span, unescape, value_tz,
 };
 use crate::Penates;
 
-/// Longest wait behind another search. With [`READ_TIME`], the answer still comes before
-/// Atrium gives up, after 1.5 s.
-const TURN_WAIT: Duration = Duration::from_millis(700);
-/// The search answers with what it found after this long.
-const READ_TIME: Duration = Duration::from_millis(500);
+/// Longest wait behind another search. With the two below and the 0.4 s that `words::find`
+/// tries for, the answer still comes before Atrium gives up, after 1.5 s.
+const TURN_WAIT: Duration = Duration::from_millis(400);
+/// What was not read after this long is not searched.
+const READ_TIME: Duration = Duration::from_millis(400);
+/// The events found are no longer parsed after this long.
+const SHOW_TIME: Duration = Duration::from_millis(150);
 /// Matching events parsed to find which come next.
 const MAX_PARSED: usize = 200;
 /// Rows kept for contacts when events could fill the answer.
@@ -66,11 +70,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
     async fn find(&self, ask: Ask, turn: Arc<Semaphore>) -> Result<Hits, &'static str> {
         let turn = tokio::time::timeout(TURN_WAIT, turn.acquire_owned());
         let turn = turn.await.ok().and_then(Result::ok).ok_or("busy")?;
-        // The words past the most are ignored, as in a search of the mail.
-        let first: Vec<&str> = ask.query.split_whitespace().take(MAX_WORDS).collect();
-        let Ok(words) = words(&first.join(" ")) else {
+        let query = Query::new(&ask.query);
+        if query.is_empty() {
             return Ok(Hits::default());
-        };
+        }
         let user = ask.user_id;
         let name = self
             .penates
@@ -109,24 +112,28 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let lang = Lang::from_code(&ask.lang).unwrap_or_default();
         self.penates
             .db
-            .read(move |c| -> penates_core::Result<Option<Hits>> {
+            .read(move |c| -> penates_core::Result<Hits> {
                 let _turn = turn;
                 let until = Instant::now() + READ_TIME;
+                let day = (Utc::now() - TimeDelta::days(1)).date_naive();
+                let events = read_events(c, &cals, day, until)?;
                 // Photos make the contacts the slower ones to read.
-                let events = events(c, &cals, &words, lang, until)?;
-                let contacts = contacts(c, &books, &words, until)?;
-                let found = share(events, contacts);
-                if Instant::now() > until {
+                let contacts = read_contacts(c, &books, until)?;
+                let all_read = Instant::now() <= until;
+                if !all_read {
                     tracing::warn!("search stopped before its last events or contacts");
-                    if found.hits.is_empty() {
-                        return Ok(None);
-                    }
                 }
-                Ok(Some(found))
+                let texts = events.iter().flat_map(|e| &e.texts);
+                let (meant, how) = find(&query, texts.chain(contacts.iter().map(|c| &c.texts)));
+                // What was typed may be in what was not read.
+                let Some(meant) = meant.filter(|_| all_read || how == How::Typed) else {
+                    return Ok(Hits::default().of(if all_read { &how } else { &How::Cut }));
+                };
+                let events = events_found(c, events, &meant, day, lang)?;
+                Ok(share(events, contacts_found(contacts, &meant)).of(&how))
             })
             .await
-            .map_err(|_| "read")?
-            .ok_or("too slow")
+            .map_err(|_| "read")
     }
 }
 
@@ -137,21 +144,26 @@ fn share(mut events: Vec<Hit>, mut contacts: Vec<Hit>) -> Hits {
     events.append(&mut contacts);
     Hits {
         hits: events,
-        more: String::new(),
+        ..Hits::default()
     }
 }
 
-fn contacts(
+struct Person {
+    texts: Texts,
+    title: String,
+    detail: String,
+}
+
+fn read_contacts(
     c: &Connection,
     books: &[(String, String)],
-    words: &[String],
     until: Instant,
-) -> rusqlite::Result<Vec<Hit>> {
+) -> rusqlite::Result<Vec<Person>> {
     let mut query = c.prepare_cached(
         "SELECT vcf FROM addressobjects
          WHERE principal = ?1 AND addressbook_id = ?2 AND deleted_at IS NULL",
     )?;
-    let mut found = Vec::new();
+    let mut all = Vec::new();
     let mut card = String::new();
     for (owner, book) in books {
         let mut rows = query.query((owner, book))?;
@@ -164,9 +176,7 @@ fn contacts(
             };
             keep_searched(vcf, &mut card);
             let contact = contact_summary(&parse_lines(&card));
-            if !contact_matches(words, &contact) {
-                continue;
-            }
+            let texts = contact_texts(&contact);
             let org = contact.org.unwrap_or_default();
             let (title, detail) = if is_blank(&contact.name) {
                 (org, String::new())
@@ -175,20 +185,34 @@ fn contacts(
             };
             // One with an address or a phone number only: neither is shown.
             if !is_blank(&title) {
-                found.push((title.to_lowercase(), title, detail));
+                all.push(Person {
+                    texts,
+                    title,
+                    detail,
+                });
             }
         }
     }
+    Ok(all)
+}
+
+/// The names that fit best first.
+fn contacts_found(all: Vec<Person>, meant: &Meant) -> Vec<Hit> {
+    let fit = |p: Person| {
+        let rank = meant.fit(&p.texts)?;
+        Some((rank, p.title.to_lowercase(), p.title, p.detail))
+    };
+    let mut found: Vec<_> = all.into_iter().filter_map(fit).collect();
     found.sort_unstable();
     found.dedup();
     found.truncate(MAX_HITS);
-    let hit = |(_, title, detail)| Hit {
+    let hit = |(_, _, title, detail)| Hit {
         kind: Kind::Contact,
         title,
         detail,
         path: String::new(),
     };
-    Ok(found.into_iter().map(hit).collect())
+    found.into_iter().map(hit).collect()
 }
 
 /// The lines of `vcf` that [`contact_summary`] reads, in `card`: a photo is most of the
@@ -215,10 +239,12 @@ fn is_blank(text: &str) -> bool {
         .all(|c| c.is_whitespace() || c.is_control() || is_hidden(c))
 }
 
-/// An event whose text holds the words, not parsed yet.
+/// An event or a series, not parsed yet.
 struct Candidate<'a> {
     cal: &'a Calendar,
-    ics: String,
+    row: i64,
+    /// Of the series and of the dates that were changed.
+    texts: Vec<Texts>,
     first: Option<NaiveDate>,
     /// `None` when its dates have no known end.
     last: Option<NaiveDate>,
@@ -226,29 +252,36 @@ struct Candidate<'a> {
     ending: bool,
 }
 
-/// The next ones first, then the latest past ones.
-fn events(
+/// The next ones first, then the latest past ones. `yesterday` is still a day of now
+/// somewhere.
+fn events_found(
     c: &Connection,
-    cals: &[Calendar],
-    words: &[String],
+    all: Vec<Candidate<'_>>,
+    meant: &Meant,
+    yesterday: NaiveDate,
     lang: Lang,
-    until: Instant,
 ) -> rusqlite::Result<Vec<Hit>> {
+    let until = Instant::now() + SHOW_TIME;
     let now = Utc::now();
-    let yesterday = (now - TimeDelta::days(1)).date_naive();
-    let (mut next, mut past) = candidates(c, cals, words, yesterday, until)?;
+    let fits = |e: &Candidate<'_>| e.texts.iter().any(|t| meant.fit(t).is_some());
+    let (mut next, mut past): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .filter(fits)
+        .partition(|e| e.last.is_none_or(|last| last >= yesterday));
     // A series that began long ago may have the very next date.
     next.sort_by_key(|e| (e.ending, e.first.unwrap_or(yesterday).max(yesterday)));
     past.sort_by_key(|e| std::cmp::Reverse(e.last));
     next.truncate(MAX_PARSED);
     past.truncate(MAX_HITS);
 
+    let mut query = c.prepare_cached("SELECT ics FROM calendarobjects WHERE rowid = ?1")?;
     let mut found: Vec<(Span, Hit)> = Vec::with_capacity(next.len() + past.len());
     for event in next.into_iter().chain(past) {
         if Instant::now() > until {
             break;
         }
-        found.extend(shown(event, words, lang, now));
+        let ics: Option<String> = query.query_row([event.row], |r| r.get(0)).optional()?;
+        found.extend(ics.and_then(|ics| shown(&event, ics, meant, lang, now)));
     }
     found.sort_by_key(|(s, _)| {
         let start = s.start.timestamp();
@@ -262,19 +295,18 @@ fn events(
     Ok(found.into_iter().map(|(_, hit)| hit).collect())
 }
 
-/// Those that may still take place on `day` or later, and the others.
-fn candidates<'a>(
+/// `day` is the first one that may still be to come.
+fn read_events<'a>(
     c: &Connection,
     cals: &'a [Calendar],
-    words: &[String],
     day: NaiveDate,
     until: Instant,
-) -> rusqlite::Result<(Vec<Candidate<'a>>, Vec<Candidate<'a>>)> {
+) -> rusqlite::Result<Vec<Candidate<'a>>> {
     let mut query = c.prepare_cached(
-        "SELECT ics, first_occurence, last_occurence FROM calendarobjects
+        "SELECT ics, first_occurence, last_occurence, rowid FROM calendarobjects
          WHERE principal = ?1 AND cal_id = ?2 AND object_type = 0 AND deleted_at IS NULL",
     )?;
-    let (mut next, mut past) = (Vec::new(), Vec::new());
+    let mut all = Vec::new();
     let mut text = EventText::default();
     for cal in cals {
         let mut rows = query.query(params![cal.principal, cal.id])?;
@@ -285,9 +317,7 @@ fn candidates<'a>(
             let Ok(ics) = row.get_ref(0)?.as_str() else {
                 continue;
             };
-            if !text.matches(ics, words) {
-                continue;
-            }
+            let texts = text.read(ics);
             let date = |i| -> rusqlite::Result<Option<NaiveDate>> {
                 let text = row.get_ref(i)?.as_str_or_null().ok().flatten();
                 Ok(text.and_then(|t| t.parse().ok()))
@@ -297,25 +327,22 @@ fn candidates<'a>(
             if last.is_none() && !text.series {
                 last = first;
             }
-            let event = Candidate {
+            all.push(Candidate {
                 cal,
-                ics: ics.to_owned(),
+                row: row.get(3)?,
+                texts,
                 first,
                 last,
                 ending: text.may_be_over(day),
-            };
-            if event.last.is_none_or(|last| last >= day) {
-                next.push(event);
-            } else {
-                past.push(event);
-            }
+            });
         }
     }
-    Ok((next, past))
+    Ok(all)
 }
 
 enum Field {
-    Text,
+    Name,
+    Notes,
     Rule,
 }
 
@@ -324,7 +351,6 @@ enum Field {
 struct EventText {
     /// Value of the property being read, folded lines joined.
     value: String,
-    text: String,
     /// The last repeat rule read, in capitals.
     rule: String,
     /// Whether the event has more than one date.
@@ -332,13 +358,14 @@ struct EventText {
 }
 
 impl EventText {
-    /// Whether one event of `ics` holds every word.
-    fn matches(&mut self, ics: &str, words: &[String]) -> bool {
+    /// What each event of `ics` says.
+    fn read(&mut self, ics: &str) -> Vec<Texts> {
         self.value.clear();
-        self.text.clear();
         self.rule.clear();
         self.series = false;
-        let (mut in_event, mut inner, mut found) = (false, 0_u32, false);
+        let (mut in_event, mut inner) = (false, 0_u32);
+        let mut all = Vec::with_capacity(1);
+        let mut texts = Texts::default();
         let mut wanted = None;
         for line in ics.split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -349,10 +376,8 @@ impl EventText {
                 continue;
             }
             match wanted.take() {
-                Some(Field::Text) => {
-                    self.text.push_str(&unescape(&self.value).to_lowercase());
-                    self.text.push('\n');
-                }
+                Some(Field::Name) => texts.name(&unescape(&self.value)),
+                Some(Field::Notes) => texts.notes(&unescape(&self.value)),
                 Some(Field::Rule) => self.rule = self.value.to_ascii_uppercase(),
                 None => {}
             }
@@ -372,13 +397,14 @@ impl EventText {
                 if inner > 0 {
                     inner -= 1;
                 } else if in_event {
-                    found = found || text_matches(words, &self.text);
-                    self.text.clear();
+                    all.push(std::mem::take(&mut texts));
                     in_event = false;
                 }
             } else if in_event && inner == 0 {
-                let field = if is("SUMMARY") || is("LOCATION") || is("DESCRIPTION") {
-                    Field::Text
+                let field = if is("SUMMARY") || is("LOCATION") {
+                    Field::Name
+                } else if is("DESCRIPTION") {
+                    Field::Notes
                 } else if is("RRULE") {
                     self.series = true;
                     Field::Rule
@@ -392,7 +418,7 @@ impl EventText {
                 }
             }
         }
-        found
+        all
     }
 
     /// Whether the series read last may have no date on `day` or later. How long a number
@@ -422,12 +448,13 @@ fn after_parameters(rest: &str) -> Option<&str> {
 /// The date of `event` to show and its row: the next one, or the last. `None` for one that
 /// is called off or cannot be read.
 fn shown(
-    event: Candidate<'_>,
-    words: &[String],
+    event: &Candidate<'_>,
+    ics: String,
+    meant: &Meant,
     lang: Lang,
     now: DateTime<Utc>,
 ) -> Option<(Span, Hit)> {
-    let object = CalendarObject::from_ics(event.ics).ok()?;
+    let object = CalendarObject::from_ics(ics).ok()?;
     let CalendarInnerData::Event(master, overrides) = object.get_inner().get_inner() else {
         return None;
     };
@@ -447,8 +474,7 @@ fn shown(
         dates.into_iter().filter_map(|occ| {
             let called_off =
                 prop(&occ, "STATUS").is_some_and(|s| s.eq_ignore_ascii_case("CANCELLED"));
-            (!called_off && text_matches(words, &event_haystack(&occ)))
-                .then(|| (span(&occ, tz), occ))
+            (!called_off && meant.fit(&event_texts(&occ)).is_some()).then(|| (span(&occ, tz), occ))
         })
     };
     // Outside a series, the event comes back whatever the period.

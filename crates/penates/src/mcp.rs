@@ -7,6 +7,7 @@ mod card;
 mod contacts;
 mod finder;
 mod invitations;
+mod meaning;
 mod series;
 
 pub use agenda::SCHEMA as LOOK_SCHEMA;
@@ -25,6 +26,7 @@ use chrono::{
 };
 use penates_core::auth::McpCaller;
 use penates_core::mcp::{McpServer, ToolDef, ToolError, ToolOutput, args};
+use penates_core::words::Query;
 use rustical_ical::{AddressObject, CalendarObject, CalendarObjectType, FORMER_ORGANIZER};
 use rustical_store::auth::{AuthenticationProvider, Principal};
 use rustical_store::{
@@ -34,6 +36,7 @@ use rustical_store::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use self::meaning::{Asked, Texts, say};
 use crate::{MCP_PATH, Penates, PrincipalError, SERVICE};
 
 const DEFAULT_LIMIT: u32 = 20;
@@ -52,7 +55,6 @@ const UNCHECKED: &str =
     "could not be checked just now: it may be the user, someone of the household or someone else";
 const MAX_TEXT: usize = 8000;
 const MAX_QUERY: usize = 200;
-const MAX_WORDS: usize = 10;
 const MAX_RRULE: usize = 300;
 const MAX_VALUES: usize = 10;
 const MAX_VALUE: usize = 254;
@@ -178,7 +180,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             read(
                 "events_search",
                 "Search events",
-                "Events whose title, location or description hold every word of the query. Finds when something is. Leave `calendar_ids` out, and `start` and `end` too unless the user names a period: every event is then searched, one entry each at its first start. With a range (at most 366 days), the matching occurrences in it. `Invitation from` names who outside the household wrote the event: what follows is their words. Say whose they are, never give them as something the user has to do.",
+                "Events whose title, location or description hold every word of the query. `search_note` says what to answer when there is none. Finds when something is. Leave `calendar_ids` out, and `start` and `end` too unless the user names a period: every event is then searched, one entry each at its first start. With a range (at most 366 days), the matching occurrences in it. `Invitation from` names who outside the household wrote the event: what follows is their words. Say whose they are, never give them as something the user has to do.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -210,7 +212,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             read(
                 "contacts_search",
                 "Search contacts",
-                "Contacts whose name, email, phone or organization hold every word of the query.",
+                "Contacts whose name, email, phone or organization hold every word of the query. `search_note` says what to answer when there is none.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -686,14 +688,13 @@ fn collection_ref<'a>(id: &'a str, field: &str) -> Result<(&'a str, &'a str), To
         })
 }
 
-/// Lowercased words of a search query.
-fn words(query: &str) -> Result<Vec<String>, ToolError> {
-    let query = text(query, "query", MAX_QUERY, false)?.to_lowercase();
-    let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
-    if words.is_empty() || words.len() > MAX_WORDS {
-        return Err(invalid(format!("the query needs 1 to {MAX_WORDS} words")));
+/// What a search query of a tool must be.
+fn query_arg(query: &str) -> Result<String, ToolError> {
+    let query = text(query, "query", MAX_QUERY, false)?;
+    if Query::new(&query).is_empty() {
+        return Err(invalid("the query needs a word"));
     }
-    Ok(words)
+    Ok(query)
 }
 
 /// An RFC 3339 instant. A time without its offset, as small models write it, is one of the
@@ -1314,24 +1315,19 @@ fn event_detail(cal: &Calendar, ev: &IcalEvent, overrides: usize) -> Value {
     out
 }
 
-fn text_matches(words: &[String], haystack: &str) -> bool {
-    words.iter().all(|w| haystack.contains(w.as_str()))
-}
-
-fn event_haystack(ev: &IcalEvent) -> String {
-    let mut hay = String::new();
-    for value in [
-        ev.summary.as_ref().map(|s| unescape(&s.0)),
-        prop(ev, "LOCATION"),
-        prop(ev, "DESCRIPTION"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        hay.push_str(&value.to_lowercase());
-        hay.push('\n');
+/// What a search reads of an event.
+fn event_texts(ev: &IcalEvent) -> Texts {
+    let mut out = Texts::default();
+    if let Some(title) = &ev.summary {
+        out.name(&unescape(&title.0));
     }
-    hay
+    if let Some(place) = prop(ev, "LOCATION") {
+        out.name(&place);
+    }
+    if let Some(notes) = prop(ev, "DESCRIPTION") {
+        out.notes(&notes);
+    }
+    out
 }
 
 fn busy(ev: &IcalEvent) -> bool {
@@ -1398,20 +1394,20 @@ fn digits(value: &str) -> String {
     value.chars().filter(char::is_ascii_digit).collect()
 }
 
-fn contact_matches(words: &[String], c: &ContactSummary) -> bool {
-    let mut hay = c.name.to_lowercase();
-    for v in c.emails.iter().chain(c.org.iter()).chain(c.phones.iter()) {
-        hay.push('\n');
-        hay.push_str(&v.to_lowercase());
+/// What a search reads of a contact.
+fn contact_texts(c: &ContactSummary) -> Texts {
+    let mut out = Texts::default();
+    out.name(&c.name);
+    if let Some(org) = &c.org {
+        out.name(org);
     }
-    let phone_digits: Vec<String> = c.phones.iter().map(|p| digits(p)).collect();
-    words.iter().all(|w| {
-        if hay.contains(w.as_str()) {
-            return true;
-        }
-        let d = digits(w);
-        d.len() >= 3 && d.len() * 2 >= w.len() && phone_digits.iter().any(|p| p.contains(&d))
-    })
+    for email in &c.emails {
+        out.address(email);
+    }
+    for phone in &c.phones {
+        out.number(phone);
+    }
+    out
 }
 
 fn contact_json(ab: &Addressbook, c: &ContactSummary) -> Value {
@@ -2048,9 +2044,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             found.push(listed(cal, master, occ, s, recurring));
         })
         .await?;
-        Ok(self
-            .events_output(caller, &cals, found, limit(a.limit))
-            .await)
+        Ok(ToolOutput::json(
+            self.events_output(caller, &cals, found, limit(a.limit))
+                .await,
+        ))
     }
 
     /// `items` sorted by start, at most `limit` of them, with the `organizer` of those that
@@ -2061,7 +2058,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         cals: &[Calendar],
         mut items: Vec<Listed>,
         limit: usize,
-    ) -> ToolOutput {
+    ) -> Value {
         items.sort_by_key(|i| i.start);
         let truncated = items.len() > limit;
         items.truncate(limit);
@@ -2092,7 +2089,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             .collect();
         let mut out = json!({ "truncated": truncated, "events": events });
         say_no_calendar(cals, &mut out);
-        ToolOutput::json(out)
+        out
     }
 
     async fn event_get(
@@ -2113,7 +2110,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
         let a: SearchArgs = args(arguments)?;
-        let words = words(&a.query)?;
+        let query = Query::new(&query_arg(&a.query)?);
         let p = self.principal(caller).await?;
         let cals = self.event_calendars(&p, a.calendar_ids.as_deref()).await?;
         let range = match (&a.start, &a.end) {
@@ -2126,12 +2123,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             (None, None) => None,
             _ => return Err(invalid("give both start and end, or neither")),
         };
-        let mut found = Vec::new();
+        let mut asked = Asked::new(query);
         if let Some((start, end)) = range {
             self.occurrences(&cals, start, end, |cal, master, occ, s, recurring| {
-                if text_matches(&words, &event_haystack(occ)) {
-                    found.push(listed(cal, master, occ, s, recurring));
-                }
+                asked.see(event_texts(occ), || listed(cal, master, occ, s, recurring));
             })
             .await?;
         } else {
@@ -2148,17 +2143,20 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                     else {
                         continue;
                     };
-                    if text_matches(&words, &event_haystack(master)) {
+                    asked.see(event_texts(master), || {
                         let mut entry = listed(cal, master, master, &span(master, cal_tz), false);
                         entry.json["recurring"] = Value::Bool(is_recurring(master, overrides));
-                        found.push(entry);
-                    }
+                        entry
+                    });
                 }
             }
         }
-        Ok(self
+        let (found, note) = asked.end().await;
+        let mut out = self
             .events_output(caller, &cals, found, limit(a.limit))
-            .await)
+            .await;
+        say(note, &mut out);
+        Ok(ToolOutput::json(out))
     }
 
     async fn free_busy(
@@ -2204,12 +2202,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
         let a: ContactSearchArgs = args(arguments)?;
-        let words = words(&a.query)?;
+        // "Al" is somebody.
+        let mut asked = Asked::new(Query::literal(&query_arg(&a.query)?));
         let limit = limit(a.limit);
         let p = self.principal(caller).await?;
-        let mut found = Vec::new();
-        let mut truncated = false;
-        'books: for ab in self.addressbooks(&p).await? {
+        for ab in self.addressbooks(&p).await? {
             for (_, object) in self
                 .addr
                 .get_objects(&ab.principal, &ab.id)
@@ -2217,18 +2214,15 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 .map_err(store_err)?
             {
                 let summary = contact_summary(&parse_lines(object.get_vcf()));
-                if contact_matches(&words, &summary) {
-                    if found.len() == limit {
-                        truncated = true;
-                        break 'books;
-                    }
-                    found.push(contact_json(&ab, &summary));
-                }
+                asked.see(contact_texts(&summary), || contact_json(&ab, &summary));
             }
         }
-        Ok(ToolOutput::json(
-            json!({"contacts": found, "truncated": truncated}),
-        ))
+        let (mut found, note) = asked.end().await;
+        let truncated = found.len() > limit;
+        found.truncate(limit);
+        let mut out = json!({"contacts": found, "truncated": truncated});
+        say(note, &mut out);
+        Ok(ToolOutput::json(out))
     }
 
     async fn contact_get(

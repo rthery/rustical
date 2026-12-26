@@ -1,11 +1,11 @@
 //! The address books behind the contacts pages. See Lific PEN-DOC-27.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use penates_core::words::{How, Query};
 use rusqlite::{OptionalExtension as _, params};
 use rustical_ical::AddressObject;
 use rustical_store::auth::{AuthenticationProvider, Principal};
@@ -17,6 +17,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
 
 use super::card::{Card, Entry, Image};
+use super::meaning::{Texts, find};
 use super::{MAX_TEXT, MAX_TITLE, ToolError, Tools, digits, email_arg, phone_arg};
 use crate::Penates;
 use crate::contacts::{
@@ -72,8 +73,8 @@ struct Found {
     uid: Option<String>,
     /// What it is sorted by, by first and by last name.
     keys: [String; 2],
-    /// What a search looks through.
-    hay: String,
+    /// What else a search looks through, one on each line.
+    more: String,
 }
 
 /// A group that is an object of its own.
@@ -264,25 +265,24 @@ fn found(at: Ref, tag: String, card: &Card) -> Found {
         name.trim_start_matches(|c: char| !c.is_alphanumeric())
             .to_owned()
     };
-    let mut hay = by_first.clone();
+    let mut more = String::new();
     let places = card.addresses();
     let places = places.iter().map(|a| a.value.line());
     let others = card.others().into_iter().filter(|(n, _)| n == "NICKNAME");
     let others = others.filter_map(|(_, t)| t);
-    for part in emails
-        .iter()
-        .chain(&phones)
-        .chain([&org, &job])
+    for part in [&org, &job]
+        .into_iter()
         .cloned()
         .chain(places)
         .chain(others)
     {
-        let _ = write!(hay, "\n{}", fold(&part));
+        more.push_str(&part.replace('\n', " "));
+        more.push('\n');
     }
     Found {
         uid: card.uid(),
         keys: [key(&by_first), key(&by_last)],
-        hay,
+        more,
         person: Person {
             at,
             tag,
@@ -317,14 +317,20 @@ fn are_two(a: &str, b: &str) -> bool {
     !shares || (a.last() == b.last() && a.first() != b.first())
 }
 
-fn matches(words: &[String], number: Option<&str>, f: &Found, groups: &[String]) -> bool {
-    let has = |d: &str| f.person.phones.iter().any(|p| digits(p).contains(d));
-    if number.is_some_and(has) {
-        return true;
+/// What a search reads of a contact.
+fn texts(f: &Found, groups: &[String]) -> Texts {
+    let mut out = Texts::default();
+    out.name(&f.person.name);
+    for name in f.more.lines().chain(groups.iter().map(String::as_str)) {
+        out.name(name);
     }
-    words
-        .iter()
-        .all(|w| f.hay.contains(w.as_str()) || groups.iter().any(|g| fold(g).contains(w.as_str())))
+    for email in &f.person.emails {
+        out.address(email);
+    }
+    for phone in &f.person.phones {
+        out.number(phone);
+    }
+    out
 }
 
 impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
@@ -424,11 +430,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
             .map_err(database)
     }
 
-    /// Everyone `keep` is true for, sorted, and how many each group has.
+    /// Everyone, sorted, and how many each group has. `read` sees each of them first.
     async fn listed(
         &self,
         user: &User,
-        keep: impl Fn(&Found, &[String]) -> bool + Send + Sync,
+        mut read: impl FnMut(&Ref, &Found, &[String]) + Send,
     ) -> Result<People> {
         let p = self.principal(user).await?;
         let (every, stars, prefs) =
@@ -449,9 +455,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
                 for g in &person.groups {
                     *groups.entry((fold(g), g.clone())).or_default() += 1;
                 }
-                if !keep(f, &person.groups) {
-                    continue;
-                }
+                read(&person.at, f, &person.groups);
                 let at = (person.at.book.clone(), person.at.object.clone());
                 person.star = stars.contains(&at);
                 let key = f.keys[usize::from(prefs.by_last)].as_str();
@@ -846,28 +850,26 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
     }
 
     async fn people(&self, user: &User) -> Result<People> {
-        self.listed(user, |_, _| true).await
+        self.listed(user, |_, _, _| {}).await
     }
 
-    async fn search(&self, user: &User, query: &str) -> Result<Vec<Person>> {
-        let query: String = query.chars().take(super::MAX_QUERY).collect();
-        let words: Vec<String> = fold(&query)
-            .split_whitespace()
-            .take(super::MAX_WORDS)
-            .map(str::to_owned)
-            .collect();
-        if words.is_empty() {
-            return Ok(Vec::new());
-        }
-        let is_number = |c: char| c.is_ascii_digit() || " +-./()".contains(c);
-        let number = digits(&query);
-        // 06 is +33 6: a number is looked for without what comes before it.
-        let number = number.trim_start_matches('0');
-        let number = (number.len() >= 3 && query.chars().all(is_number)).then_some(number);
-        let found = self
-            .listed(user, |f, groups| matches(&words, number, f, groups))
+    async fn search(&self, user: &User, query: &str) -> Result<(Vec<Person>, How)> {
+        let query = Query::new(query);
+        let mut all: HashMap<Ref, Texts> = HashMap::new();
+        let people = self
+            .listed(user, |at, f, groups| {
+                all.insert(at.clone(), texts(f, groups));
+            })
             .await?;
-        Ok(found.list)
+        tokio::task::spawn_blocking(move || {
+            let (meant, how) = find(&query, all.values());
+            let fit = |p: Person| Some((meant.as_ref()?.fit(all.get(&p.at)?)?, p));
+            let mut found: Vec<_> = people.list.into_iter().filter_map(fit).collect();
+            found.sort_by_key(|(rank, _)| *rank);
+            (found.into_iter().map(|(_, p)| p).collect(), how)
+        })
+        .await
+        .map_err(database)
     }
 
     async fn open(&self, user: &User, contact: &Ref) -> Result<Detail> {

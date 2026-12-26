@@ -47,7 +47,7 @@
   .cal:has(> .phone-search) { grid-template: "find" auto "bar" auto "grid" minmax(0, 1fr) / minmax(0, 1fr); } .cal > .phone-search { grid-area: find; margin: 0 16px 8px; width: auto; }
   .cal > .cbar { padding-inline-start: 16px; } .cbar h1 { font-size: 20px; line-height: 26px; order: 0; }
   #selection { height: 64px; padding-inline: 8px; }
-  .plist { padding-inline: 8px 0; } .plist > .prow, .plist > .state { margin-inline-end: 8px; } .prow { grid-template-columns: 40px minmax(0, 1fr); min-height: 60px; gap: 14px; user-select: none; -webkit-touch-callout: none; } .prow__n { font-size: 16px; line-height: 22px; } .rail { width: 26px; padding-bottom: 88px; } .rail button { font-size: 10px; } .plet { scroll-margin-top: 0; }
+  .plist { padding-inline: 8px 0; } .plist > .help { margin-inline: 8px; } .plist > .prow, .plist > .state { margin-inline-end: 8px; } .prow { grid-template-columns: 40px minmax(0, 1fr); min-height: 60px; gap: 14px; user-select: none; -webkit-touch-callout: none; } .prow__n { font-size: 16px; line-height: 22px; } .rail { width: 26px; padding-bottom: 88px; } .rail button { font-size: 10px; } .plet { scroll-margin-top: 0; }
   .cpage { padding: 0 16px 48px; } .chead { flex-direction: column; text-align: center; gap: 12px; } .chead h1 { font-size: 26px; line-height: 32px; } .chead .chips { justify-content: center; } .cquick { justify-content: center; } .cquick a { width: 66px; } .cgrid { grid-template-columns: minmax(0, 1fr); } .cbox { padding: 16px; }
   .epic { flex-direction: column; padding: 8px 0 24px; } .fline { flex-wrap: wrap; } .fline > .text-field { flex: 1 1 100%; } .fline > .w-kind { width: auto; flex: 1; } .flines { gap: 12px; } .fcol--2 { grid-template-columns: minmax(0, 1fr); } .fcol--bd { grid-template-columns: 64px minmax(0, 1fr) 80px; } .fcol--town { grid-template-columns: 112px minmax(0, 1fr); } .fcol--town > :last-child { grid-column: 1 / -1; } .fkept { padding-inline-start: 36px; }
   .dup__c { gap: 8px; grid-template-columns: minmax(0, 1fr); } .bdrow { padding: 0; gap: 12px; }
@@ -57,3 +57,4 @@
   .app:has(.cal), .app:has(.cal) .app__main, .cal, .plistwrap, .scroll { display: block; height: auto; overflow: visible; } .prow { break-inside: avoid; } .pgroup { content-visibility: visible; }
 }
 }
+.plist > .help { margin-block-end: 8px; }
