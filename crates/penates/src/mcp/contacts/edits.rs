@@ -118,6 +118,85 @@ PHOTO;ENCODING=b;TYPE=PNG:{other}"
 }
 
 #[test]
+fn a_merged_label_shows_over_one_of_apple() {
+    let merged = |one: &str, two: &str| {
+        let card = |lines: &str| vcf("3.0", &format!("FN:A\r\n{lines}"));
+        merged(&card(one), &card(two))
+    };
+    for (one, kind) in [
+        (
+            "item1.EMAIL:a@example.org\r\nitem1.X-ABLabel:_$!<Other>!$_",
+            Kind::Other,
+        ),
+        (
+            "item1.EMAIL:a@example.org\r\nitem1.X-ABLabel:_$!<Work>!$_",
+            Kind::Work,
+        ),
+        (
+            "item1.EMAIL;TYPE=HOME:a@example.org\r\nitem1.X-ABLabel:",
+            Kind::Home,
+        ),
+    ] {
+        let two = "x.EMAIL:a@example.org\r\nx.X-ABLabel:Shop\\, back";
+        let card = merged(one, two);
+        let emails = card.emails();
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].label.as_deref(), Some("Shop, back"), "{one}");
+        assert_eq!(emails[0].kind, kind, "{one}");
+        assert_eq!(unfolded(&card).matches("X-ABLABEL").count(), 1, "{one}");
+    }
+    // The label goes to that line only.
+    let card = merged(
+        "a.EMAIL:a@example.org\r\na.TEL:+44 7700 900136\r\na.X-ABLabel:_$!<Other>!$_",
+        "x.EMAIL:a@example.org\r\nx.X-ABLabel:Shop",
+    );
+    assert_eq!(card.emails()[0].label.as_deref(), Some("Shop"));
+    assert_eq!(card.phones()[0].label, None);
+    // One's own label stays, and both lines are kept.
+    let card = merged(
+        "a.EMAIL:a@example.org\r\na.X-ABLabel:Boat",
+        "x.EMAIL:a@example.org\r\nx.X-ABLabel:Shop",
+    );
+    let labels: Vec<_> = card.emails().into_iter().filter_map(|e| e.label).collect();
+    assert_eq!(labels, ["Boat", "Shop"]);
+}
+
+#[test]
+fn a_person_shown_as_their_company_stays_so() {
+    let acme = read(&vcf("3.0", "N:Martin;Claire;;;\r\nFN:Acme\r\nORG:Acme"));
+    assert_eq!(acme.own_name().as_deref(), Some("Acme"));
+    let card = saved(&acme, json!({"last": "Durand"}));
+    assert_eq!(card.name(), "Acme");
+    assert!(card.text().contains("N:Durand;Claire;;;"));
+    assert_eq!(saved(&acme, json!({"shown": ""})).name(), "Claire Martin");
+    // A company that gets a name is shown by it.
+    let shop = read(&vcf("3.0", "N:;;;;\r\nFN:Acme\r\nORG:Acme"));
+    assert_eq!(shop.own_name(), None);
+    assert_eq!(saved(&shop, json!({"first": "Claire"})).name(), "Claire");
+    assert_eq!(saved(&shop, json!({"org": "Tern"})).name(), "Tern");
+}
+
+#[test]
+fn a_card_of_endless_addresses_does_not_hold_the_search() {
+    let emails = many(1990, |i| format!("EMAIL:{i}{}\r\n", ".a".repeat(1000)));
+    let card = read(&vcf(
+        "3.0",
+        &format!("FN:Zoe Lind\r\n{}", emails.trim_end()),
+    ));
+    let at = Ref {
+        book: "ann/contacts".into(),
+        object: "a".into(),
+    };
+    let start = Instant::now();
+    let said = texts(&found(at, String::new(), &card), &[]);
+    let search = |typed: &str| find(&Query::new(typed), std::iter::once(&said)).0;
+    assert!(search("nowhere").is_none());
+    assert!(search("zoe lind").is_some());
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+#[test]
 fn a_name_of_its_own_stays_until_it_is_changed() {
     let mum = read(&vcf("3.0", "N:Martin;Claire;;;\r\nFN:Mum"));
     let card = saved(&mum, json!({"last": "Durand"}));

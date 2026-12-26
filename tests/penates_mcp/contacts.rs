@@ -1074,6 +1074,10 @@ ADR:;;9 Heron Way;Leeds;;;\r\nCATEGORIES:Oncology,Night shift\r\nPHOTO;ENCODING=
         .await;
     let go = answer["group"].as_str().unwrap();
     assert_ne!(go, chess);
+    let same = ann
+        .done("regroup", json!({"group": "Go", "name": "Go"}))
+        .await;
+    assert_eq!(same["group"], answer["group"]);
     assert!(ann.page(&format!("?g={go}")).await.contains(">Go</h1>"));
     for gone in [chess, "Go", "0", "é"] {
         let gone = gone.replace('é', "%C3%A9");

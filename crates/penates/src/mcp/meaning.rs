@@ -11,11 +11,16 @@ use super::digits;
 
 /// Characters of a name that are searched: a title from outside may be endless.
 const MAX_NAME: usize = 1000;
+/// Names of one thing, and their characters in all: each is compared with all the others.
+const MAX_NAMES: usize = 100;
+const MAX_NAMED: usize = 5000;
 
 /// What an event or a contact says, ready to be searched.
 #[derive(Default)]
 pub(super) struct Texts {
     names: Name,
+    count: usize,
+    length: usize,
     /// The names a mistake may be of, one on each line.
     said: String,
     notes: String,
@@ -28,16 +33,29 @@ impl Texts {
         if name.is_empty() {
             return;
         }
-        let end = name.char_indices().nth(MAX_NAME);
+        if let Some(name) = self.also(name) {
+            self.said.push_str(name);
+            self.said.push('\n');
+        }
+    }
+
+    /// Adds a name as far as there is room, and gives what was kept.
+    fn also<'a>(&mut self, name: &'a str) -> Option<&'a str> {
+        let room = MAX_NAME.min(MAX_NAMED - self.length);
+        if self.count == MAX_NAMES || room == 0 {
+            return None;
+        }
+        let end = name.char_indices().nth(room);
         let name = &name[..end.map_or(name.len(), |(at, _)| at)];
+        self.count += 1;
+        self.length += name.chars().count();
         self.names.also(name);
-        self.said.push_str(name);
-        self.said.push('\n');
+        Some(name)
     }
 
     /// An address: no mistake is corrected into it.
     pub(super) fn address(&mut self, address: &str) {
-        self.names.also(address);
+        self.also(address);
     }
 
     pub(super) fn notes(&mut self, text: &str) {

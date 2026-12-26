@@ -1108,7 +1108,7 @@ impl Card {
         let full = self.full_name();
         let (first, last) = self.names();
         let is_own = !full.is_empty()
-            && full != self.nameless()
+            && (full != self.nameless() || !self.said().is_empty())
             && !self.made(&first, &last).contains(&full);
         is_own.then_some(full)
     }
@@ -1125,7 +1125,9 @@ impl Card {
         auto: &str,
     ) {
         let full = self.full_name();
-        let is_auto = full.is_empty() || full == auto || full == self.nameless();
+        // A person may be shown as their company.
+        let is_named = !self.said().is_empty();
+        let is_auto = full.is_empty() || !is_named && (full == auto || full == self.nameless());
         let way = self.made(&was.0, &was.1).iter().position(|n| *n == full);
         let changed = (was.0.as_str(), was.1.as_str()) != (first, last);
         if changed {
@@ -1506,16 +1508,8 @@ impl Card {
                 continue;
             }
             if let Some(i) = same.into_iter().find(|i| mine[*i].label.is_none()) {
-                let at = mine[i].at;
-                let group = self.lines.iter().find(|l| l.id == at);
-                let group = group.and_then(|l| l.group.clone()).unwrap_or_else(|| {
-                    let group = free();
-                    self.change(at, |l| l.group = Some(group.clone()));
-                    group
-                });
-                let label = l.group.as_deref().and_then(|g| labels.get(g));
-                if let Some(label) = label {
-                    self.add_to(&group, label);
+                if let Some(label) = l.group.as_deref().and_then(|g| labels.get(g)) {
+                    self.set_label(mine[i].at, mine[i].kind, label, &mut free);
                 }
                 mine[i].label = said.label;
                 continue;
@@ -1562,6 +1556,48 @@ impl Card {
             }
         }
         self.set_note(&note);
+    }
+
+    /// Gives line `at`, of this `kind`, a label in place of one of Apple's own.
+    fn set_label(&mut self, at: usize, kind: Kind, label: &Line, free: impl FnOnce() -> String) {
+        let live = |l: &&Line| l.own && !l.gone;
+        let group = self.lines.iter().find(|l| l.id == at);
+        let group = group.and_then(|l| l.group.clone());
+        let of_group = |l: &&Line| live(l) && group.is_some() && l.group == group;
+        let old = self
+            .lines
+            .iter()
+            .filter(of_group)
+            .find(|l| l.name == "X-ABLABEL");
+        let old = old.map(|l| l.id);
+        let is_shared = self
+            .lines
+            .iter()
+            .filter(of_group)
+            .any(|l| l.id != at && !matches!(l.name.as_str(), "X-ABLABEL" | "X-ABADR"));
+        if old.is_some() && kind != Kind::Other {
+            self.change(at, |l| l.set_kind(kind));
+        }
+        match (old, group) {
+            (Some(old), _) if !is_shared => self.change(old, |l| {
+                l.params.clone_from(&label.params);
+                l.value.clone_from(&label.value);
+            }),
+            (None, Some(group)) if !is_shared => self.add_to(&group, label),
+            (_, was) => {
+                let group = free();
+                let more: Vec<Line> = self
+                    .all("X-ABADR")
+                    .filter(|(_, l)| was.is_some() && l.group == was)
+                    .map(|(_, l)| l.clone())
+                    .collect();
+                self.change(at, |l| l.group = Some(group.clone()));
+                self.add_to(&group, label);
+                for line in &more {
+                    self.add_to(&group, line);
+                }
+            }
+        }
     }
 
     /// Adds a copy of `line`, of another contact, to a group of this one.

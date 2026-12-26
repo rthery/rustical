@@ -1158,7 +1158,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
     async fn change_group(&self, user: &User, group: &str, new: Option<&str>) -> Result<Done> {
         let new = new.map(group_name).transpose()?;
         if new.as_deref() == Some(group) {
-            return Ok(Done::default());
+            return Ok(Done {
+                group: Some(group_id(self.key().await?, user.id, group)),
+                ..Done::default()
+            });
         }
         let p = self.principal(user).await?;
         let every = self.every(&p).await?;
