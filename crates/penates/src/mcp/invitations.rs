@@ -1254,7 +1254,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
 
     /// The object holding `uid`, trashed ones included: its id and text. The store keeps one
     /// object per UID, whatever its id (phones pick their own).
-    async fn stored_object(
+    pub(super) async fn stored_object(
         &self,
         cal: &Calendar,
         uid: &str,
@@ -1460,6 +1460,37 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         )
         .await;
         Ok(sent_output(sent, &recipients))
+    }
+
+    /// [`Self::invitation_send`] for the pages, where the person sees the event itself.
+    pub(super) async fn tell_guests(
+        &self,
+        caller: &McpCaller,
+        cal: &Calendar,
+        object: &CalendarObject,
+        cancelled: bool,
+        recipients: &[String],
+    ) -> Result<Value, ToolError> {
+        let calendar = Parsed::read_own(object.get_ics())
+            .ok_or_else(|| invalid("this event cannot be read"))?;
+        let event = calendar.master().ok_or(ToolError::NotFound)?;
+        let (master, overrides) = typed(object).ok_or(ToolError::NotFound)?;
+        let (_, start, end, _) = times(master, cal.get_timezone());
+        let arguments = json!({
+            "calendar_id": calendar_id(cal),
+            "uid": object.get_uid(),
+            "kind": if cancelled { "cancellation" } else { "invitation" },
+            "title": title(event),
+            "start": start,
+            "end": end,
+            "location": event.value("LOCATION").map_or_default(short),
+            "description": event.value("DESCRIPTION").map_or_default(unescape),
+            "repeats": is_recurring(master, overrides),
+            "edited_occurrences": edited(master, overrides.len()),
+            "recipients": recipients,
+        });
+        let sent = self.invitation_send(caller, arguments).await?;
+        Ok(sent.structured.unwrap_or_default())
     }
 
     async fn mail(

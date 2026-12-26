@@ -201,7 +201,9 @@ pub async fn cmd_serve(
     }
     let app = match &penates {
         Some((penates, _)) => penates.wrap(
-            app_with!(penates.auth_provider()),
+            app_with!(penates.auth_provider()).layer(axum::Extension(
+                penates.agenda(addr_store.clone(), cal_store.clone()),
+            )),
             Some(penates.mcp_server(addr_store.clone(), cal_store.clone())?),
         )?,
         None => app_with!(principal_store.clone()),

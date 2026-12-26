@@ -2,8 +2,12 @@
 //! token's user, with `RustiCal`'s access rules (the user's own collections and those of
 //! the principals they are a member of). See Lific PEN-DOC-22.
 
+mod agenda;
 mod finder;
 mod invitations;
+mod series;
+
+pub use agenda::SCHEMA as LOOK_SCHEMA;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1564,6 +1568,7 @@ fn date_line(name: &str, d: NaiveDate) -> ContentLine {
 }
 
 /// New start and end of an event, as lines.
+#[derive(Debug, Clone, Copy)]
 enum When {
     Timed(DateTime<Utc>, DateTime<Utc>),
     /// First and last day.

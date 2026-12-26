@@ -4,6 +4,7 @@
 //! table, app tokens that follow the Atrium credential epoch, stored in the same SQLite
 //! file as `RustiCal`'s data.
 
+pub mod agenda;
 mod app_tokens;
 mod mcp;
 mod pages;
@@ -69,6 +70,7 @@ pub const MIGRATIONS: &[&str] = &[
     app_tokens::APP_TOKEN_SCHEMA,
     penates_core::auth::SCHEMA_SLIDING,
     penates_core::tokens::DEVICE_SCHEMA,
+    mcp::LOOK_SCHEMA,
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -442,6 +444,9 @@ async fn authenticate<AP: AuthenticationProvider>(
         Ok(Some(user)) => match p.principal(&user).await {
             Ok(principal) => {
                 services = p.sessions.services(&user);
+                if browser {
+                    req.extensions_mut().insert(user);
+                }
                 Some(principal)
             }
             Err(PrincipalError::Conflict) if browser => {
