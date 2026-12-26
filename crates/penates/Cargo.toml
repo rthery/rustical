@@ -29,5 +29,6 @@ iana-time-zone.workspace = true
 caldata.workspace = true
 rustical_ical.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 vtimezones-rs.workspace = true

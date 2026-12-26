@@ -13,6 +13,7 @@ use maud::{Html as Markup, html};
 use penates_ui::Lang;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rustical_penates::agenda::{Cal, Dates, Prefs, Ref, Shared, User, Why};
+use rustical_penates::contacts;
 use rustical_store::auth::Principal;
 use serde::Deserialize;
 
@@ -65,13 +66,16 @@ pub struct Signed {
     principal: Principal,
     user: User,
     agenda: Shared,
+    contacts: contacts::Shared,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Signed {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, StatusCode> {
-        let Ok(Extension(agenda)) = parts.extract::<Extension<Shared>>().await else {
+        let agenda = parts.extract::<Extension<Shared>>().await;
+        let contacts = parts.extract::<Extension<contacts::Shared>>().await;
+        let (Ok(Extension(agenda)), Ok(Extension(contacts))) = (agenda, contacts) else {
             return Err(StatusCode::NOT_FOUND);
         };
         let principal = parts.extract::<Principal>().await;
@@ -83,6 +87,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
             principal,
             user,
             agenda,
+            contacts,
         })
     }
 }

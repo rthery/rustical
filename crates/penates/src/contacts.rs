@@ -232,12 +232,20 @@ pub struct Person {
     pub star: bool,
 }
 
+/// A group and how many people are in it.
+#[derive(Debug, Clone)]
+pub struct Group {
+    /// Names it in an address, and says nothing of its name.
+    pub id: String,
+    pub name: String,
+    pub count: usize,
+}
+
 /// All the person's contacts, sorted.
 #[derive(Debug, Default)]
 pub struct People {
     pub list: Vec<Person>,
-    /// Names of the groups and how many people each has.
-    pub groups: Vec<(String, usize)>,
+    pub groups: Vec<Group>,
 }
 
 /// A value of a contact opened.
@@ -330,6 +338,8 @@ pub struct Done {
     /// Names the change for [`Contacts::undo`].
     pub undo: Option<String>,
     pub contact: Option<Ref>,
+    /// The id of the group it made or changed.
+    pub group: Option<String>,
 }
 
 /// Why two contacts look like one person.

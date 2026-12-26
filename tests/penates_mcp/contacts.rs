@@ -6,13 +6,12 @@ use rustical_ical::AddressObject;
 use rustical_store::{AddressbookReadStore, AddressbookWriteStore};
 
 const HOME: &str = "/frontend/contacts";
-const PAGES: [&str; 15] = [
+const PAGES: [&str; 14] = [
     "",
     "?q=hana",
-    "?g=Friends",
     "/contact?c=ann%2Fcontacts&o=hana",
     "/with?c=ann%2Fcontacts&o=hana",
-    "/new?name=Milo%20Hart&g=Friends",
+    "/new?q=Milo%20Hart",
     "/edit?c=ann%2Fcontacts&o=hana",
     "/pick",
     "/birthdays",
@@ -93,6 +92,16 @@ impl Ctx {
             .unwrap();
     }
 
+    async fn delete_all(&self, book: &str, objects: &[&str]) {
+        let (owner, book) = book.split_once('/').unwrap();
+        for object in objects {
+            let store = &*self.addr_store;
+            AddressbookWriteStore::delete_object(store, owner, book, object, false)
+                .await
+                .unwrap();
+        }
+    }
+
     /// The text of a contact, unfolded; `None` once deleted.
     async fn text(&self, book: &str, object: &str) -> Option<String> {
         let (owner, book) = book.split_once('/').unwrap();
@@ -148,8 +157,29 @@ impl Ann {
         answer
     }
 
+    async fn get(&self, path: &str) -> Response {
+        let req = Request::get(path)
+            .header(header::HOST, "127.0.0.1:7105")
+            .header(header::ACCEPT_LANGUAGE, "en")
+            .header(header::COOKIE, &self.cookie);
+        send(&self.ctx.app, req.body(Body::empty()).unwrap()).await
+    }
+
+    /// A page of any part of Diarium.
+    async fn any_page(&self, path: &str) -> String {
+        let res = self.get(path).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        body_text(res).await
+    }
+
     async fn page(&self, path: &str) -> String {
         page(&self.ctx.app, &self.cookie, path).await
+    }
+
+    /// The page of a group, from its link in the menu.
+    async fn group(&self, name: &str) -> String {
+        self.page(&format!("?g={}", group_id(&self.page("").await, name)))
+            .await
     }
 
     async fn text(&self, object: &str) -> String {
@@ -176,6 +206,17 @@ impl Ann {
         }
         self.done("save", body).await
     }
+}
+
+/// What the menu of `page` calls a group in its link.
+fn group_id(page: &str, name: &str) -> String {
+    let mut links = page.split("/contacts?g=").skip(1);
+    let is_it = |link: &&str| {
+        let link = link.split("</a>").next().unwrap();
+        link.contains(&format!(">{name}</span>"))
+    };
+    let link = links.find(is_it).unwrap_or_else(|| panic!("no {name}"));
+    link.split('"').next().unwrap().to_owned()
 }
 
 fn at(object: &str) -> Value {
@@ -392,7 +433,7 @@ async fn contacts_are_made_moved_deleted_and_brought_back() {
     ] {
         assert!(text.contains(line), "{line} in {text}");
     }
-    let page = ann.page("?g=Friends").await;
+    let page = ann.group("Friends").await;
     assert!(
         page.contains("Milo Hart") && page.contains("Hana Sato") && !page.contains("Karl Weber")
     );
@@ -460,7 +501,7 @@ async fn groups_are_kept_the_way_each_phone_has_them() {
             .contains("CATEGORIES:Friends,Book\\, club")
     );
     assert!(ann.text("karl").await.contains("CATEGORIES:Book\\, club"));
-    assert!(ann.page("?g=Book%2C%20club").await.contains("2 contacts"));
+    assert!(ann.group("Book, club").await.contains("2 contacts"));
     assert_eq!(ann.undo(&answer).await, StatusCode::NO_CONTENT);
     assert_eq!(ann.text("hana").await, HANA);
 
@@ -474,7 +515,7 @@ async fn groups_are_kept_the_way_each_phone_has_them() {
     ctx.card("ann/iphone", "adam", vcf("adam-uid", "FN:Adam Fischer"))
         .await;
     let zoe = ctx.text("ann/iphone", "zoe").await;
-    let page = ann.page("?g=Climbing").await;
+    let page = ann.group("Climbing").await;
     assert!(page.contains("Zoe Lind") && page.contains("1 contact<"));
     let pick = ann.page("/pick").await;
     assert_eq!(pick.matches("name=\"who\"").count(), 4);
@@ -501,7 +542,7 @@ async fn groups_are_kept_the_way_each_phone_has_them() {
             .unwrap()
             .contains("CATEGORIES")
     );
-    assert!(ann.page("?g=New%20one").await.contains("Adam Fischer"));
+    assert!(ann.group("New one").await.contains("Adam Fischer"));
 
     let taken = json!({"group": "Climbing", "name": "Friends"});
     assert_eq!(
@@ -733,7 +774,7 @@ async fn the_list_is_found_sorted_and_linked() {
         ">Shop<",
         ">Mobile<",
         "Hanako",
-        "/frontend/agenda/new?g=hana%40example%2Eorg",
+        "/frontend/agenda/new?wb=ann%2Fcontacts&amp;wo=hana",
     ] {
         assert!(page.contains(part), "{part}");
     }
@@ -924,4 +965,175 @@ X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:kim-1";
     let text = ann.text("group").await;
     assert!(text.contains("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:karl-uid\r\n"));
     assert!(!text.contains("kim-1"), "{text}");
+}
+
+/// The values in the query of each address in `page`, decoded, with that address and their name.
+fn queries(page: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for attribute in [
+        " href=\"",
+        " src=\"",
+        " action=\"",
+        " data-url=\"",
+        " data-href=\"",
+    ] {
+        for link in page.split(attribute).skip(1) {
+            let link = link.split('"').next().unwrap().replace("&amp;", "&");
+            let Some((path, query)) = link.split_once('?') else {
+                continue;
+            };
+            for part in query.split('&') {
+                let (name, value) = part.split_once('=').unwrap_or((part, ""));
+                let mut bytes = Vec::new();
+                let mut rest = value.bytes();
+                while let Some(b) = rest.next() {
+                    bytes.push(match b {
+                        b'+' => b' ',
+                        b'%' => {
+                            let hex = [rest.next().unwrap(), rest.next().unwrap()];
+                            u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap()
+                        }
+                        b => b,
+                    });
+                }
+                let value = String::from_utf8(bytes).unwrap().to_lowercase();
+                out.push((path.to_owned(), name.to_owned(), value));
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_link_says_who_or_which_group() {
+    let ann = Ann::new().await;
+    let book = "ann/contacts";
+    ann.ctx.delete_all(book, &["hana", "karl"]).await;
+    for (id, name) in [("c1", "Iris Okafor"), ("c2", "Iris J Okafor")] {
+        let fields = format!(
+            "FN:{name}\r\nEMAIL:iris@clinic.example\r\nTEL:+44 7700 900188\r\nORG:Tern Clinic\r\n\
+ADR:;;9 Heron Way;Leeds;;;\r\nCATEGORIES:Oncology,Night shift\r\nPHOTO;ENCODING=b;TYPE=PNG:{PNG}"
+        );
+        ann.ctx.card(book, id, vcf(id, &fields)).await;
+    }
+    let of = "c=ann%2Fcontacts&o=c1";
+    let group = group_id(&ann.page("").await, "Oncology");
+    let mut paths: Vec<String> = [
+        "",
+        "?q=iris",
+        "?q=nobody+at+all",
+        "/new",
+        "/new?q=Iris",
+        "/pick",
+        "/birthdays",
+        "/doubles",
+        "/settings",
+        "/trash",
+    ]
+    .map(|p| format!("{HOME}{p}"))
+    .into();
+    for page in ["contact", "with", "edit"] {
+        paths.push(format!("{HOME}/{page}?{of}"));
+    }
+    paths.push(format!("{HOME}?g={group}"));
+    paths.push(format!("{HOME}/new?g={group}"));
+    paths.push("/frontend/agenda".into());
+    paths.push("/frontend/agenda/new?wb=ann%2Fcontacts&wo=c1".into());
+    let words = [
+        "iris", "okafor", "clinic", "tern", "heron", "leeds", "900188", "oncology", "night",
+        "shift", "nobody", "@",
+    ];
+    let mut seen = 0;
+    for path in paths {
+        let page = ann.any_page(&path).await;
+        for (to, name, value) in queries(&page) {
+            // What was searched has its own name, which no log keeps. The map is another site.
+            if name == "q" && to.starts_with(HOME) || to.starts_with("https://www.openstreetmap") {
+                continue;
+            }
+            seen += 1;
+            let said = words.iter().find(|w| value.contains(**w));
+            assert_eq!(said, None, "{to}?{name}={value} in {path}");
+        }
+    }
+    assert!(seen > 100, "{seen}");
+    let script = include_str!("../../crates/frontend/public/assets/penates/contacts.js");
+    assert!(!script.contains("{ g: "));
+
+    // A group is still found after each change, by the answer.
+    let to = json!({"contacts": [at("c1")], "group": "Chess", "on": true});
+    let answer = ann.done("group", to).await;
+    let chess = answer["group"].as_str().unwrap();
+    assert!(
+        ann.page(&format!("?g={chess}"))
+            .await
+            .contains(">Chess</h1>")
+    );
+    let answer = ann
+        .done("regroup", json!({"group": "Chess", "name": "Go"}))
+        .await;
+    let go = answer["group"].as_str().unwrap();
+    assert_ne!(go, chess);
+    assert!(ann.page(&format!("?g={go}")).await.contains(">Go</h1>"));
+    for gone in [chess, "Go", "0", "é"] {
+        let gone = gone.replace('é', "%C3%A9");
+        let res = open(&ann.ctx.app, &ann.cookie, &format!("?g={gone}")).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{gone}");
+    }
+    let form = ann.page(&format!("/new?g={group}")).await;
+    assert!(form.contains(r#"data-group="Oncology" aria-pressed="true""#));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_starts_with_a_guest_only_from_a_contact_one_may_read() {
+    let ann = Ann::new().await;
+    let ctx = &ann.ctx;
+    ok(&ctx.app, "bob", "calendars_list", json!({})).await;
+    ok(&ctx.app, "cyd", "calendars_list", json!({})).await;
+    ctx.addressbook("bob", "private").await;
+    ctx.addressbook("cyd", "family").await;
+    ctx.principals.add_membership("ann", "cyd").await.unwrap();
+    let sam = "FN:Sam\r\nEMAIL:sam@secret.example";
+    ctx.card("bob/private", "sam", vcf("s", sam)).await;
+    let sue = "FN:Sue\r\nEMAIL:sue@shared.example\r\nEMAIL:sue2@shared.example";
+    ctx.card("cyd/family", "sue", vcf("t", sue)).await;
+    ctx.card("ann/contacts", "deaf", vcf("d", "FN:No Mail"))
+        .await;
+
+    let new = |book: &str, object: &str| {
+        format!(
+            "/frontend/agenda/new?wb={}&wo={object}",
+            book.replace('/', "%2F")
+        )
+    };
+    let own = ann.any_page(&new("ann/contacts", "hana")).await;
+    assert!(own.contains("hana@example.org"));
+    let shared = new("cyd/family", "sue");
+    let page = ann.any_page(&shared).await;
+    assert!(page.contains("sue@shared.example") && !page.contains("sue2@"));
+    assert!(
+        ann.any_page(&new("ann/contacts", "deaf"))
+            .await
+            .contains("id=\"form\"")
+    );
+    ctx.principals
+        .remove_membership("ann", "cyd")
+        .await
+        .unwrap();
+    for path in [
+        shared,
+        new("bob/private", "sam"),
+        new("ann/contacts", "nobody"),
+        new("bob", "sam"),
+    ] {
+        let res = ann.get(&path).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        let text = body_text(res).await;
+        assert!(!text.contains("secret.example") && !text.contains("shared.example"));
+    }
+    // An address in the link is not read.
+    let page = ann
+        .any_page("/frontend/agenda/new?g=eve%40example.net")
+        .await;
+    assert!(!page.contains("eve@example.net"));
 }

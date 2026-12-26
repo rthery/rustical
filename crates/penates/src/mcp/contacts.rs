@@ -1,7 +1,7 @@
 //! The address books behind the contacts pages. See Lific PEN-DOC-27.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -13,6 +13,7 @@ use rustical_store::{
     Addressbook, AddressbookStore, CalendarStore, CombinedCalendarStore, Edit, ObjectEdit,
     PrefixedCalendarStore,
 };
+use sha2::{Digest as _, Sha256};
 use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
 
@@ -21,8 +22,8 @@ use super::meaning::{Texts, find};
 use super::{MAX_TEXT, MAX_TITLE, ToolError, Tools, digits, email_arg, phone_arg};
 use crate::Penates;
 use crate::contacts::{
-    Address, Alike, Book, Contacts, Detail, Done, Double, Imported, Item, Kind, Merge, Other,
-    People, Person, Photo, Prefs, Ref, Result, Save, Shared, Trashed, User, Value, Why,
+    Address, Alike, Book, Contacts, Detail, Done, Double, Group, Imported, Item, Kind, Merge,
+    Other, People, Person, Photo, Prefs, Ref, Result, Save, Shared, Trashed, User, Value, Why,
 };
 
 /// Per person: favorites, settings, and pairs that are not one person.
@@ -44,6 +45,8 @@ CREATE TABLE contact_apart (
     two TEXT NOT NULL,
     PRIMARY KEY (user_id, one, two)
 ) STRICT, WITHOUT ROWID;
+CREATE TABLE contact_key (key BLOB NOT NULL) STRICT;
+INSERT INTO contact_key VALUES (randomblob(32));
 ";
 
 /// Values of one kind in a contact, unless it has more already.
@@ -152,6 +155,8 @@ struct Pages<AP: AuthenticationProvider, AS> {
     tools: Tools<AP, AS>,
     undo: Mutex<HashMap<i64, VecDeque<Undoable>>>,
     known: Mutex<HashMap<String, Arc<Known>>>,
+    /// What the ids of groups are made with.
+    key: OnceLock<Vec<u8>>,
 }
 
 impl<AP: AuthenticationProvider> Penates<AP> {
@@ -169,6 +174,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
             },
             undo: Mutex::default(),
             known: Mutex::default(),
+            key: OnceLock::new(),
         })
     }
 }
@@ -235,6 +241,17 @@ fn group_name(name: &str) -> Result<String> {
         return Err(Why::Group);
     }
     Ok(name)
+}
+
+/// Names a group in an address: nobody can tell its name from it.
+fn group_id(key: &[u8], user: i64, name: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(key);
+    hash.update(user.to_be_bytes());
+    hash.update(name);
+    hash.finalize()[..9]
+        .iter()
+        .fold(String::new(), |id, b| format!("{id}{b:02x}"))
 }
 
 /// Text of a contact on one line, with nothing that hides or reorders it.
@@ -413,6 +430,21 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         Ok(out)
     }
 
+    /// The key of [`group_id`], of this database only.
+    async fn key(&self) -> Result<&[u8]> {
+        if self.key.get().is_none() {
+            let read = self
+                .tools
+                .penates
+                .db
+                .read(|c| -> penates_core::Result<Vec<u8>> {
+                    Ok(c.query_row("SELECT key FROM contact_key", [], |r| r.get(0))?)
+                });
+            let _ = self.key.set(read.await.map_err(database)?);
+        }
+        self.key.get().map(Vec::as_slice).ok_or(Why::Internal)
+    }
+
     async fn stars(&self, user: i64) -> Result<HashSet<(String, String)>> {
         self.tools
             .penates
@@ -437,8 +469,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         mut read: impl FnMut(&Ref, &Found, &[String]) + Send,
     ) -> Result<People> {
         let p = self.principal(user).await?;
-        let (every, stars, prefs) =
-            tokio::try_join!(self.every(&p), self.stars(user.id), self.prefs(user))?;
+        let (every, stars, prefs, key) = tokio::try_join!(
+            self.every(&p),
+            self.stars(user.id),
+            self.prefs(user),
+            self.key()
+        )?;
         let mut list: Vec<(bool, &str, Person)> = Vec::new();
         let mut groups: BTreeMap<(String, String), usize> = BTreeMap::new();
         for (_, known) in &every {
@@ -467,7 +503,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         list.sort_by(|a, b| (a.0, a.1, &a.2.at.object).cmp(&(b.0, b.1, &b.2.at.object)));
         Ok(People {
             list: list.into_iter().map(|(_, _, p)| p).collect(),
-            groups: groups.into_iter().map(|((_, name), n)| (name, n)).collect(),
+            groups: groups
+                .into_iter()
+                .map(|((_, name), count)| Group {
+                    id: group_id(key, user.id, &name),
+                    name,
+                    count,
+                })
+                .collect(),
         })
     }
 
@@ -1005,6 +1048,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         Ok(Done {
             undo,
             contact: Some(at),
+            group: None,
         })
     }
 
@@ -1019,7 +1063,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         tracing::info!(user = user.id, count = contacts.len(), "contacts deleted");
         Ok(Done {
             undo,
-            contact: None,
+            ..Done::default()
         })
     }
 
@@ -1107,6 +1151,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         Ok(Done {
             undo,
             contact: None,
+            group: Some(group_id(self.key().await?, user.id, &group)),
         })
     }
 
@@ -1152,9 +1197,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
             return Err(Why::Gone);
         }
         let undo = self.write(user, batch).await?;
+        let key = self.key().await?;
+        let group = new.map(|n| group_id(key, user.id, &n));
         Ok(Done {
             undo,
             contact: None,
+            group,
         })
     }
 
@@ -1288,6 +1336,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Contacts for Pages<AP, AS
         Ok(Done {
             undo,
             contact: pairs.first().map(|m| m.one.clone()),
+            group: None,
         })
     }
 

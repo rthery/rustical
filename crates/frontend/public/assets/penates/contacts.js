@@ -95,7 +95,8 @@
   }
 
   const inGroup = (group) => (row) => JSON.parse(row.dataset.g).includes(group);
-  const groupUrl = (group) => `${HOME}?${new URLSearchParams({ g: group })}`;
+  // An id from the server: an address never says the name of a group.
+  const groupUrl = ({ group }) => `${HOME}?g=${group}`;
 
   function addPeople(group) {
     askPeople({
@@ -104,7 +105,7 @@
       act: t("Add", "Ajouter"),
       send: async (contacts) => {
         const answer = await post("group", { contacts, group, on: true });
-        if (!answer.error) setTimeout(() => finish(answer, `${contacts.length} ${t("added to", "dans")} ${group}`, groupUrl(group)));
+        if (!answer.error) setTimeout(() => finish(answer, `${contacts.length} ${t("added to", "dans")} ${group}`, groupUrl(answer)));
         return answer;
       },
     });
@@ -297,7 +298,7 @@
       const { group } = $("[data-group].plist").dataset;
       askName(group, async (name) => {
         const answer = await post("regroup", { group, name });
-        if (!answer.error) setTimeout(() => finish(answer, t("Group renamed", "Groupe renommé"), groupUrl(name)));
+        if (!answer.error) setTimeout(() => finish(answer, t("Group renamed", "Groupe renommé"), groupUrl(answer)));
         return answer;
       });
     },

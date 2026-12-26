@@ -15,7 +15,9 @@ type Body<T> = Result<Json<T>, JsonRejection>;
 
 fn done(shell: &Shell, result: contacts::Result<Done>) -> Response {
     match result {
-        Ok(d) => Json(json!({ "undo": d.undo, "contact": d.contact })).into_response(),
+        Ok(d) => {
+            Json(json!({ "undo": d.undo, "contact": d.contact, "group": d.group })).into_response()
+        }
         Err(why) => refused(shell.lang(), why),
     }
 }

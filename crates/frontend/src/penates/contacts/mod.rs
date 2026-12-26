@@ -13,7 +13,7 @@ use penates_ui::Lang;
 use penates_ui::components::avatar;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rustical_penates::agenda;
-use rustical_penates::contacts::{Book, People, Person, Prefs, Ref, Shared, User, Why};
+use rustical_penates::contacts::{Book, Group, People, Person, Prefs, Ref, Shared, User, Why};
 use rustical_store::auth::Principal;
 use serde_json::json;
 
@@ -125,6 +125,10 @@ impl Ctx {
         })
     }
 
+    fn group(&self, id: &str) -> Option<&Group> {
+        self.people.groups.iter().find(|g| g.id == id)
+    }
+
     fn book_name(&self, id: &str) -> String {
         let book = self.books.iter().find(|b| b.id == id);
         book.map_or_else(String::new, book_name)
@@ -146,8 +150,8 @@ pub fn url(page: &str, at: &Ref) -> String {
     format!("{HOME}/{page}?c={}&o={}", safe(&at.book), safe(&at.object))
 }
 
-fn group_url(name: &str) -> String {
-    format!("{HOME}?g={}", safe(name))
+fn group_url(group: &Group) -> String {
+    format!("{HOME}?g={}", group.id)
 }
 
 /// A mail to these addresses, in the mail app of the device.
@@ -235,10 +239,10 @@ const fn status(why: Why) -> StatusCode {
 }
 
 /// Which page is open, for the menus.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Place<'a> {
     List,
-    Group(&'a str),
+    Group(&'a Group),
     Birthdays,
     Doubles,
     Settings,
@@ -255,18 +259,18 @@ fn sidebar(ctx: &Ctx, place: Place) -> Markup {
             }
         }
     };
-    let add = if let Place::Group(name) = place {
-        format!("{HOME}/new?g={}", safe(name))
+    let add = if let Place::Group(group) = place {
+        format!("{HOME}/new?g={}", group.id)
     } else {
         format!("{HOME}/new")
     };
     html! {
         a class="btn btn--primary side__new only-desk" href=(add) data-key="c" { (icon("user-plus")) (t(l, "New contact", "Nouveau contact")) }
-        (row(HOME, "contact-round", "Contacts", place == Place::List, ctx.people.list.len()))
-        (row(&format!("{HOME}/birthdays"), "cake", t(l, "Birthdays", "Anniversaires"), place == Place::Birthdays, 0))
-        (row(&format!("{HOME}/doubles"), "merge", t(l, "Merge doubles", "Fusionner les doublons"), place == Place::Doubles, ctx.doubles))
+        (row(HOME, "contact-round", "Contacts", matches!(place, Place::List), ctx.people.list.len()))
+        (row(&format!("{HOME}/birthdays"), "cake", t(l, "Birthdays", "Anniversaires"), matches!(place, Place::Birthdays), 0))
+        (row(&format!("{HOME}/doubles"), "merge", t(l, "Merge doubles", "Fusionner les doublons"), matches!(place, Place::Doubles), ctx.doubles))
         div class="side__head" { span { (t(l, "Groups", "Groupes")) } (icon_button("plus", t(l, "New group", "Nouveau groupe"), "new-group")) }
-        @for (name, count) in &ctx.people.groups { (row(&group_url(name), "tag", name, place == Place::Group(name), *count)) }
+        @for g in &ctx.people.groups { (row(&group_url(g), "tag", &g.name, matches!(place, Place::Group(open) if open.id == g.id), g.count)) }
         div class="side__sep" {}
         (row(super::agenda::HOME, "calendar-days", t(l, "Calendar", "Agenda"), false, 0))
     }
@@ -284,9 +288,9 @@ fn tabs(ctx: &Ctx, place: Place) -> Markup {
     html! {
         nav class="tabbar" aria-label=(t(l, "Sections", "Rubriques")) {
             (tab(super::agenda::HOME, "calendar-days", t(l, "Calendar", "Agenda"), false))
-            (tab(HOME, "contact-round", "Contacts", place != Place::Settings))
+            (tab(HOME, "contact-round", "Contacts", !matches!(place, Place::Settings)))
             button class="tabbar__item" type="button" popovertarget="sidebar" { span class="tabbar__icon" { (icon("tag")) } span { (t(l, "Groups", "Groupes")) } }
-            (tab(&format!("{HOME}/settings"), "settings", t(l, "Settings", "Réglages"), place == Place::Settings))
+            (tab(&format!("{HOME}/settings"), "settings", t(l, "Settings", "Réglages"), matches!(place, Place::Settings)))
         }
     }
 }
@@ -337,7 +341,7 @@ fn dialogs(ctx: &Ctx, limit: usize) -> Markup {
             form {
                 h2 class="dialog__title" id="groups-title" { (t(l, "Groups", "Groupes")) }
                 div class="pick" {
-                    @for (name, _) in &ctx.people.groups { label class="check-row" { input type="checkbox" class="checkbox" value=(name); span class="ell" { (name) } } }
+                    @for g in &ctx.people.groups { label class="check-row" { input type="checkbox" class="checkbox" value=(g.name); span class="ell" { (g.name) } } }
                     @if ctx.people.groups.is_empty() { p class="muted" { (t(l, "No group yet.", "Pas encore de groupe.")) } }
                 }
                 (error_line())
@@ -406,7 +410,7 @@ fn page(
         a class="icon-btn only-desk" href={ (HOME) "/settings" } aria-label=(t(l, "Settings", "Réglages")) data-tooltip=(t(l, "Settings", "Réglages")) { (icon("settings")) }
     };
     let body = html! {
-        div class={ "cal" @if place == Place::Form { " cal--form" } } id="cal" { (main) }
+        div class={ "cal" @if matches!(place, Place::Form) { " cal--form" } } id="cal" { (main) }
         (selection(l))
         (dialogs(ctx, shell.limit_mb))
         (tabs(ctx, place))

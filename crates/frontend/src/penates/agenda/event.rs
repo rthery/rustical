@@ -8,6 +8,7 @@ use penates_ui::Lang;
 use penates_ui::components::avatar;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rustical_penates::agenda::{Answer, Cal, Detail, Every, Guest, Prefs, Repeat, Why};
+use rustical_penates::contacts;
 use serde::Deserialize;
 
 use super::super::{Shell, icon, note, plural, t};
@@ -230,8 +231,9 @@ pub struct NewQuery {
     c: Option<String>,
     o: Option<String>,
     k: Option<String>,
-    /// The address of a guest.
-    g: Option<String>,
+    /// The contact to invite: its address book and itself.
+    wb: Option<String>,
+    wo: Option<String>,
 }
 
 pub async fn new(
@@ -273,8 +275,20 @@ pub async fn new(
             let last = day_of(Some(&last)).unwrap_or(ctx.day);
             (ctx.day, last.max(ctx.day))
         });
-        let address = q.g.filter(|g| g.contains('@') && g.len() <= 254);
-        let guest = address.filter(|_| ctx.has_mail).map(|address| Guest {
+        let address = match q.wb.zip(q.wo).filter(|_| ctx.has_mail) {
+            Some((book, object)) => {
+                let contact = contacts::Ref { book, object };
+                let found = by.contacts.open(&by.user, &contact).await;
+                let found = found.map_err(|e| match e {
+                    contacts::Why::Internal => Why::Internal,
+                    _ => Why::Gone,
+                })?;
+                found.person.emails.into_iter().next()
+            }
+            None => None,
+        };
+        let address = address.filter(|a| a.contains('@') && a.len() <= 254);
+        let guest = address.map(|address| Guest {
             name: address.clone(),
             address,
             answer: Answer::Waiting,

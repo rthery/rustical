@@ -150,7 +150,7 @@ fn quick(l: Lang, d: &Detail) -> Markup {
                 (action("phone", t(l, "Call", "Appeler"), &call("tel", n)))
                 (action("message-square", "Message", &call("sms", n)))
             }
-            @if let Some(e) = p.emails.first() { (action("calendar-plus", t(l, "Invite", "Inviter"), &format!("{}/new?g={}", agenda::HOME, safe(e)))) }
+            @if !p.emails.is_empty() { (action("calendar-plus", t(l, "Invite", "Inviter"), &format!("{}/new?wb={}&wo={}", agenda::HOME, safe(&p.at.book), safe(&p.at.object)))) }
             @if let Some(place) = place {
                 a href={ "https://www.openstreetmap.org/search?query=" (safe(&place)) } target="_blank" rel="noopener noreferrer" { span { (icon("map-pin")) } (t(l, "Map", "Carte")) }
             }
@@ -238,7 +238,7 @@ pub async fn contact(shell: Shell, by: Signed, Query(q): Query<ContactQuery>) ->
                     div {
                         h1 { (p.name) }
                         @if !work.is_empty() { p class="muted" { (work.join(", ")) } }
-                        @if !p.groups.is_empty() { div class="chips" { @for g in &p.groups { a class="tagchip" href=(group_url(g)) { (g) } } } }
+                        @if !p.groups.is_empty() { div class="chips" { @for g in ctx.people.groups.iter().filter(|g| p.groups.contains(&g.name)) { a class="tagchip" href=(group_url(g)) { (g.name) } } } }
                     }
                 }
                 (quick(l, &d))

@@ -4,7 +4,7 @@ use axum::extract::Query;
 use axum::response::Response;
 use maud::{Html as Markup, html};
 use penates_ui::components::{search_cut, searched_instead};
-use rustical_penates::contacts::{How, Person};
+use rustical_penates::contacts::{Group, How, Person};
 use serde::Deserialize;
 
 use super::super::{icon, t};
@@ -146,7 +146,7 @@ pub async fn contacts(shell: Shell, by: Signed, Query(q): Query<ListQuery>) -> R
     if let Some((found, how)) = found {
         let list: Vec<&Person> = found.iter().collect();
         let title = format!("{} {query}", t(l, "Results for", "Résultats pour"));
-        let named = format!("{HOME}/new?name={}", safe(query));
+        let named = format!("{HOME}/new?q={}", safe(query));
         let main = html! {
             (find_on_phone(&ctx, query))
             (head(&title, &people_count(l, list.len()), &html! {}))
@@ -164,7 +164,10 @@ pub async fn contacts(shell: Shell, by: Signed, Query(q): Query<ListQuery>) -> R
         return page(&shell, &by, &ctx, Place::List, &title, query, &main);
     }
     if !q.g.is_empty() {
-        return group(&shell, &by, &ctx, &q.g);
+        return match ctx.group(&q.g) {
+            Some(open) => group(&shell, &by, &ctx, open),
+            None => failed(&shell, &by, super::Why::Gone),
+        };
     }
     let list: Vec<&Person> = ctx.people.list.iter().collect();
     let actions = menu(
@@ -197,11 +200,9 @@ pub async fn contacts(shell: Shell, by: Signed, Query(q): Query<ListQuery>) -> R
     page(&shell, &by, &ctx, Place::List, "Contacts", "", &main)
 }
 
-fn group(shell: &Shell, by: &Signed, ctx: &Ctx, name: &str) -> Response {
+fn group(shell: &Shell, by: &Signed, ctx: &Ctx, open: &Group) -> Response {
     let l = ctx.l;
-    if !ctx.people.groups.iter().any(|(g, _)| g == name) {
-        return failed(shell, by, super::Why::Gone);
-    }
+    let name = open.name.as_str();
     let is_in = |p: &&Person| p.groups.iter().any(|g| g == name);
     let list: Vec<&Person> = ctx.people.list.iter().filter(is_in).collect();
     let to: Vec<&str> = list
@@ -231,7 +232,7 @@ fn group(shell: &Shell, by: &Signed, ctx: &Ctx, name: &str) -> Response {
             } @else { (rows(ctx, &list, false)) }
         }
     };
-    page(shell, by, ctx, Place::Group(name), name, "", &main)
+    page(shell, by, ctx, Place::Group(open), name, "", &main)
 }
 
 #[derive(Deserialize)]

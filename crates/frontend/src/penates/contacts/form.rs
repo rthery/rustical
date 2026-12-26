@@ -41,9 +41,10 @@ struct Form {
 
 #[derive(Deserialize)]
 pub struct NewQuery {
+    /// What was searched and not found.
     #[serde(default)]
-    name: String,
-    /// The group it starts in.
+    q: String,
+    /// The id of the group it starts in.
     #[serde(default)]
     g: String,
 }
@@ -57,7 +58,7 @@ pub async fn new(shell: Shell, by: Signed, Query(q): Query<NewQuery>) -> Respons
     let own = ctx.books.iter().find(|b| b.group.is_none());
     let chosen = ctx.books.iter().find(|b| b.id == ctx.prefs.book);
     let book = chosen.or(own).or_else(|| ctx.books.first());
-    let name: String = q.name.trim().chars().take(200).collect();
+    let name: String = q.q.trim().chars().take(200).collect();
     let is_number = |c: char| c.is_ascii_digit() || " +-./()".contains(c);
     let mut form = Form {
         book: book.map_or_else(String::new, |b| b.id.clone()),
@@ -81,9 +82,9 @@ pub async fn new(shell: Shell, by: Signed, Query(q): Query<NewQuery>) -> Respons
     } else {
         form.first = name;
     }
-    if ctx.people.groups.iter().any(|(g, _)| *g == q.g) {
-        form.back = group_url(&q.g);
-        form.groups.push(q.g);
+    if let Some(group) = ctx.group(&q.g) {
+        form.back = group_url(group);
+        form.groups.push(group.name.clone());
     }
     let title = t(ctx.l, "New contact", "Nouveau contact");
     page(&shell, &by, &ctx, Place::Form, title, "", &form.page(&ctx))
@@ -329,7 +330,7 @@ impl Form {
                             (icon("tags"))
                             div class="fcol" {
                                 div class="chips" data-chips {
-                                    @for (g, _) in &ctx.people.groups { button class="chip" type="button" data-act="chip" data-group=(g) aria-pressed=(if self.groups.contains(g) { "true" } else { "false" }) { (g) } }
+                                    @for g in ctx.people.groups.iter().map(|g| &g.name) { button class="chip" type="button" data-act="chip" data-group=(g) aria-pressed=(if self.groups.contains(g) { "true" } else { "false" }) { (g) } }
                                     button class="chip" type="button" data-act="new-chip" { (icon("plus")) (t(l, "New group", "Nouveau groupe")) }
                                 }
                             }
