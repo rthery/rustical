@@ -293,7 +293,7 @@ pub fn day_of(text: Option<&str>) -> Option<NaiveDate> {
 pub const fn status(why: Why) -> StatusCode {
     match why {
         Why::Gone => StatusCode::NOT_FOUND,
-        Why::Changed => StatusCode::CONFLICT,
+        Why::Changed | Why::Unseen => StatusCode::CONFLICT,
         Why::ReadOnly | Why::Organizer => StatusCode::FORBIDDEN,
         Why::Mail | Why::MailUnsure | Why::NotKept => StatusCode::BAD_GATEWAY,
         Why::Internal => StatusCode::INTERNAL_SERVER_ERROR,

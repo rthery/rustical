@@ -227,7 +227,7 @@ async fn a_member_sees_and_changes_only_what_is_shared_with_them() {
         ),
         (
             "tell",
-            json!({"event": theirs, "guests": ["x@example.net"]}),
+            json!({"event": theirs, "tag": "x", "send": "x", "guests": ["x@example.net"]}),
         ),
         (
             "look",
@@ -463,6 +463,26 @@ async fn what_a_phone_changed_meanwhile_is_not_overwritten() {
         );
         assert_eq!(ctx.stored("lesson").await, stored);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_is_taken_back_whole_or_not_at_all() {
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    let page = open(a, &cookie, "?v=week&d=2026-10-13").await.text;
+    let event = event_on(&page, "Piano");
+    let next = save(&event, json!({"title": "Violin", "scope": "next"}));
+    let answer = done(a, &cookie, "save", next).await;
+    // A phone changes the new half.
+    let page = open(a, &cookie, "?v=week&d=2026-10-13").await.text;
+    let half = event_on(&page, "Violin")["o"].as_str().unwrap().to_owned();
+    let theirs = ctx.stored(&half).await.replace("Room 1", "Room 9");
+    put(a, &cookie, &half, &theirs).await;
+    let before = ctx.stored("lesson").await;
+    let (status, _) = post(a, &cookie, "undo", json!({"undo": answer["undo"]})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(ctx.stored("lesson").await, before);
+    assert!(ctx.stored(&half).await.contains("Room 9"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -741,7 +761,7 @@ async fn guests_hear_of_it_only_when_the_person_says_so() {
         a,
         &cookie,
         "tell",
-        json!({"event": event, "guests": tell["guests"]}),
+        json!({"event": event, "tag": tell["tag"], "send": "a1", "guests": tell["guests"]}),
     )
     .await;
     assert_eq!(ctx.sent().len(), 1);
@@ -751,7 +771,7 @@ async fn guests_hear_of_it_only_when_the_person_says_so() {
         a,
         &cookie,
         "tell",
-        json!({"event": event, "guests": ["eve@example.net"]}),
+        json!({"event": event, "tag": tell["tag"], "send": "a2", "guests": ["eve@example.net"]}),
     )
     .await;
     assert!(!status.is_success());
@@ -795,7 +815,7 @@ async fn guests_hear_of_it_only_when_the_person_says_so() {
         a,
         &cookie,
         "tell",
-        json!({"event": {"c": tell["c"], "o": tell["o"]}, "cancelled": true, "guests": tell["guests"]}),
+        json!({"event": {"c": tell["c"], "o": tell["o"]}, "tag": tell["tag"], "send": "a3", "cancelled": true, "guests": tell["guests"]}),
     )
     .await;
     assert_eq!(ctx.sent()[1]["method"], "CANCEL");
@@ -818,7 +838,7 @@ async fn an_invitation_is_answered_from_its_page() {
         a,
         &cookie,
         "answer",
-        json!({"id": id, "cal": "ann/home", "answer": "yes"}),
+        json!({"id": id, "cal": "ann/home", "answer": "yes", "send": "b1"}),
     )
     .await;
     assert_eq!(ctx.sent().len(), 1);
@@ -847,7 +867,7 @@ async fn an_invitation_is_answered_from_its_page() {
         a,
         &cookie,
         "answer",
-        json!({"id": "other", "cal": "ann/home", "answer": "no"}),
+        json!({"id": "other", "cal": "ann/home", "answer": "no", "send": "b2"}),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -899,4 +919,126 @@ async fn pages_speak_french_and_the_old_ones_stay() {
     let cookie = quiet.ann().await;
     let page = open(&quiet.app, &cookie, "").await.text;
     assert!(!page.contains("/invitations"));
+}
+
+/// Monday evening in Los Angeles, which is Tuesday morning in Paris.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_from_another_zone_names_the_days_the_page_shows() {
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:call\r\n\
+        DTSTAMP:20260901T080000Z\r\nDTSTART;TZID=America/Los_Angeles:20261005T200000\r\n\
+        DTEND;TZID=America/Los_Angeles:20261005T210000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\n\
+        SUMMARY:Call\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    put(a, &cookie, "call", ics).await;
+    let card = open(a, &cookie, "/event?c=ann%2Fhome&o=call").await.text;
+    assert!(card.contains("Every week on Tuesday"), "{card}");
+    let event = event_on(&card, "Call");
+    let repeat = json!({"every": "week", "interval": 1, "weekdays": [1]});
+    done(
+        a,
+        &cookie,
+        "save",
+        save(&event, json!({"title": "Long call", "repeat": repeat})),
+    )
+    .await;
+    let (_, ics) = ctx.find("call").await.unwrap();
+    assert!(ics.contains("SUMMARY:Long call"), "{ics}");
+    assert!(ics.contains("RRULE:FREQ=WEEKLY;BYDAY=MO\r\n"), "{ics}");
+
+    // The same day of the month is not the same one for both.
+    let monthly = ics
+        .replace("FREQ=WEEKLY;BYDAY=MO", "FREQ=MONTHLY;BYDAY=1MO")
+        .replace("UID:call", "UID:board");
+    put(a, &cookie, "board", &monthly).await;
+    let card = open(a, &cookie, "/event?c=ann%2Fhome&o=board").await.text;
+    assert!(card.contains("Repeats, set in another app"), "{card}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_really_sent_an_invitation_is_shown() {
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    // Mallory's mail is proven to be hers, and names Bob as the organizer.
+    let id = ctx.receive("mallory@evil.example", "REQUEST", LUNCH);
+    let page = open(a, &cookie, "/invitations").await.text;
+    assert!(page.contains("mallory@evil.example"), "{page}");
+    assert!(page.contains("was sent by someone else"), "{page}");
+    let body = json!({"id": id, "cal": "ann/home", "answer": "yes", "send": "one"});
+    done(a, &cookie, "answer", body).await;
+    let (id, _) = ctx.find("lunch-1").await.unwrap();
+    let card = open(a, &cookie, &format!("/event?c=ann%2Fhome&o={id}")).await;
+    assert!(card.text.contains("mallory@evil.example"), "{}", card.text);
+
+    ctx.receive(
+        "bob@example.net",
+        "REQUEST",
+        &LUNCH.replace("lunch-1", "lunch-2"),
+    );
+    let page = open(a, &cookie, "/invitations").await.text;
+    assert!(!page.contains("was sent by someone else"), "{page}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_get_only_what_the_person_saw_and_once() {
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    let made = done(
+        a,
+        &cookie,
+        "save",
+        json!({"cal": "ann/home", "title": "Party", "times": timed("2035-06-12", 1200, 1320),
+               "guests": ["bob@example.net", "dan@example.net"]}),
+    )
+    .await;
+    let tell = &made["tell"][0];
+    let body = |tag: &Value, send: &str| {
+        json!({"event": {"c": tell["c"], "o": tell["o"]}, "tag": tag, "send": send,
+               "guests": tell["guests"]})
+    };
+    // A phone writes another note while the question is on the screen.
+    let (id, ics) = ctx.find(tell["o"].as_str().unwrap()).await.unwrap();
+    let edited = ics.replace("SUMMARY:Party", "DESCRIPTION:Bring money\r\nSUMMARY:Party");
+    put(a, &cookie, &id, &edited).await;
+    let (status, answer) = post(a, &cookie, "tell", body(&tell["tag"], "one")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was sent")
+    );
+    assert_eq!(ctx.sent().len(), 0);
+
+    // Refused for sure, so the same question may be answered again.
+    let card = open(a, &cookie, &format!("/event?c=ann%2Fhome&o={id}"))
+        .await
+        .text;
+    let tag = card.split("data-version=\"").nth(1).unwrap();
+    let tag = json!(tag.split('"').next().unwrap());
+    ctx.mail.lock().unwrap().refusal = Some("rate_limited");
+    let (status, _) = post(a, &cookie, "tell", body(&tag, "two")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    ctx.mail.lock().unwrap().refusal = None;
+    done(a, &cookie, "tell", body(&tag, "two")).await;
+    assert_eq!(ctx.sent().len(), 1);
+    // The answer was lost on the way: asked again, it does not leave again.
+    done(a, &cookie, "tell", body(&tag, "two")).await;
+    assert_eq!(ctx.sent().len(), 1);
+    // Sending does not make another event of it.
+    done(a, &cookie, "tell", body(&tag, "three")).await;
+    assert_eq!(ctx.sent().len(), 2);
+
+    // The mail service stopped while sending.
+    ctx.mail.lock().unwrap().refusal = Some("the mail may have left");
+    for _ in 0..2 {
+        let (_, answer) = post(a, &cookie, "tell", body(&tag, "four")).await;
+        assert!(answer["error"].as_str().unwrap().contains("may have left"));
+        ctx.mail.lock().unwrap().refusal = None;
+    }
+    assert_eq!(ctx.sent().len(), 2);
+    for send in [String::new(), "x".repeat(65), "a b".into()] {
+        let (status, _) = post(a, &cookie, "tell", body(&tag, &send)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }

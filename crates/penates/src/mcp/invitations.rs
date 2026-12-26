@@ -658,6 +658,30 @@ pub(super) fn guest_addresses(given: &[String]) -> Result<Vec<String>, ToolError
 }
 
 /// The shared fields of an event, without vendor parameters.
+/// Why a mail to guests is refused when [`version`] differs.
+pub(super) const UNSEEN: &str = "this event changed since the person saw it";
+
+/// Names what guests are mailed of an event, apart from what sending and answers change.
+pub(super) fn version(ics: &str) -> String {
+    let events = Parsed::read_own(ics).map_or_default(|c| c.events);
+    let mut lines = Vec::new();
+    for event in &events {
+        lines.push(line("BEGIN", "VEVENT".into()));
+        lines.extend(
+            shared(event)
+                .into_iter()
+                .filter(|l| !matches!(l.name.as_str(), "SEQUENCE" | "DTSTAMP"))
+                .map(|l| match address(&l) {
+                    Some(a) if l.name == "ATTENDEE" => line("ATTENDEE", a),
+                    _ => l,
+                }),
+        );
+    }
+    let mut name = penates_core::b64url(&penates_core::sha256(generate(&lines)));
+    name.truncate(24);
+    name
+}
+
 fn shared(event: &Event) -> Vec<ContentLine> {
     event
         .lines
@@ -1310,6 +1334,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         caller: &McpCaller,
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
+        self.send_seen(caller, arguments, None).await
+    }
+
+    /// With `seen`, only while the event says what [`version`] was made of.
+    #[allow(clippy::too_many_lines)]
+    async fn send_seen(
+        &self,
+        caller: &McpCaller,
+        arguments: Value,
+        seen: Option<&str>,
+    ) -> Result<ToolOutput, ToolError> {
         let a: SendArgs = args(arguments)?;
         let uid = id_arg(&a.uid, "uid")?;
         let mut recipients: Vec<String> = Vec::with_capacity(a.recipients.len());
@@ -1326,6 +1361,9 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let p = self.principal(caller).await?;
         let cal = self.calendar(&p, &a.calendar_id).await?;
         let (object_id, object, deleted) = self.event_or_deleted(&cal, uid).await?;
+        if seen.is_some_and(|seen| version(object.get_ics()) != seen) {
+            return Err(invalid(UNSEEN));
+        }
         let mut calendar = Parsed::read_own(object.get_ics())
             .ok_or_else(|| invalid("this event cannot be read"))?;
         let master = calendar.master().ok_or(ToolError::NotFound)?;
@@ -1470,6 +1508,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         object: &CalendarObject,
         cancelled: bool,
         recipients: &[String],
+        seen: &str,
     ) -> Result<Value, ToolError> {
         let calendar = Parsed::read_own(object.get_ics())
             .ok_or_else(|| invalid("this event cannot be read"))?;
@@ -1489,7 +1528,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
             "edited_occurrences": edited(master, overrides.len()),
             "recipients": recipients,
         });
-        let sent = self.invitation_send(caller, arguments).await?;
+        let sent = self.send_seen(caller, arguments, Some(seen)).await?;
         Ok(sent.structured.unwrap_or_default())
     }
 

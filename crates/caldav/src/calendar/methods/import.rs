@@ -36,6 +36,9 @@ pub async fn route_import<C: CalendarStore, DP: DavPushStore>(
         )
             .into_response());
     }
+    if rustical_ical::is_out_of_range(&body) {
+        return Ok((StatusCode::BAD_REQUEST, "an event is too long or too far").into_response());
+    }
     let parser = IcalParser::from_slice(body.as_bytes());
     let cal = match parser.expect_one() {
         Ok(cal) => cal,

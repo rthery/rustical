@@ -1,6 +1,6 @@
 use crate::{
     Calendar, CalendarStore, CalendarStorePruneDeleted,
-    calendar_store::{CalendarQuery, CalendarReadStore, CalendarWriteStore},
+    calendar_store::{CalendarQuery, CalendarReadStore, CalendarWriteStore, ObjectEdit},
 };
 use async_trait::async_trait;
 use rustical_ical::CalendarObject;
@@ -225,6 +225,15 @@ impl CalendarWriteStore for CombinedCalendarStore {
         self.store_for_id(cal_id)
             .replace_object(principal, cal_id, object_id, object, old, deleted)
             .await
+    }
+
+    /// Stores with a prefix are read only.
+    async fn write_all(&self, edits: Vec<ObjectEdit>) -> Result<(), crate::Error> {
+        let prefixed = |e: &ObjectEdit| self.stores.keys().any(|p| e.cal_id.starts_with(p));
+        if edits.iter().any(prefixed) {
+            return Err(crate::Error::ReadOnly);
+        }
+        self.default.write_all(edits).await
     }
 
     async fn delete_object(

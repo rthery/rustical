@@ -26,7 +26,7 @@ use rustical_ical::{AddressObject, CalendarObject, CalendarObjectType, FORMER_OR
 use rustical_store::auth::{AuthenticationProvider, Principal};
 use rustical_store::{
     Addressbook, AddressbookStore, Calendar, CalendarQuery, CalendarReadStore, CalendarStore,
-    CalendarWriteStore, CombinedCalendarStore, PrefixedCalendarStore,
+    CalendarWriteStore, CombinedCalendarStore, Edit, ObjectEdit, PrefixedCalendarStore,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -887,8 +887,7 @@ impl Span {
 
 /// `local` in `tz`, or as UTC without one (floating times).
 fn local_to_utc(local: NaiveDateTime, tz: Option<chrono_tz::Tz>) -> DateTime<Utc> {
-    tz.and_then(|tz| tz.from_local_datetime(&local).earliest())
-        .map_or_else(|| local.and_utc(), |t| t.with_timezone(&Utc))
+    tz.map_or_else(|| local.and_utc(), |tz| series::place(local, tz))
 }
 
 fn instant(value: &CalDateOrDateTime, tz: Option<chrono_tz::Tz>) -> DateTime<Utc> {
@@ -2535,7 +2534,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         let (object_id, object) = self.find_event(&cal, uid).await?;
         check_named(&object, &a.current_title, a.edited_occurrences)?;
         self.cal
-            .delete_object(&cal.principal, &cal.id, &object_id, true)
+            .write_all(vec![ObjectEdit {
+                principal: cal.principal.clone(),
+                cal_id: cal.id.clone(),
+                object_id,
+                edit: Edit::Trash {
+                    old: object.get_ics().to_owned(),
+                },
+            }])
             .await
             .map_err(store_err)?;
         tracing::info!(user = caller.user.id, calendar = %calendar_id(&cal), "event deleted over MCP");

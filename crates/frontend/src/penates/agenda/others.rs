@@ -296,6 +296,11 @@ pub async fn settings(shell: Shell, by: Signed, headers: HeaderMap) -> Response 
     page(&shell, &by, &ctx, &Place::Settings, title, &main)
 }
 
+/// That the mail came from someone else than the organizer it names.
+pub fn sent_by(l: Lang, address: &str) -> Markup {
+    html! { (t(l, "It was sent by someone else than the organizer: ", "Elle a été envoyée par une autre personne que l'organisateur : ")) (address) }
+}
+
 fn invitation(ctx: &Ctx, i: &Invitation) -> Markup {
     let l = ctx.l;
     let day = i.start.date();
@@ -320,6 +325,7 @@ fn invitation(ctx: &Ctx, i: &Invitation) -> Markup {
                     @if !i.place.is_empty() { " · " (i.place) }
                 }
                 p class="small" { (t(l, "From", "De")) " " (i.from) @if i.from != i.address { ", " (i.address) } }
+                @if let Some(by) = &i.sent_by { p class="small invite__free" { (icon("triangle-exclamation-point")) (sent_by(l, by)) } }
                 @if !i.verified { p class="small invite__free" { (icon("triangle-exclamation-point")) (t(l, "Nothing proves that this mail came from them.", "Rien ne prouve que ce mail vient de cette personne.")) } }
                 @if i.changes { p class="small invite__free" { (icon("info")) (t(l, "You have this event already, and it changes.", "Tu as déjà cet événement, et il change.")) } }
                 @else if let Some(meets) = &i.meets { p class="small invite__free" { (icon("circle-exclamation-point")) (t(l, "At the same time as ", "En même temps que ")) (grid::title(l, meets)) } }
@@ -367,8 +373,8 @@ pub async fn invitations(shell: Shell, by: Signed, headers: HeaderMap) -> Respon
 
 /// How many invitations wait, for the menus.
 pub async fn waiting(shell: Shell, by: Signed) -> Response {
-    match by.agenda.invitations(&by.user).await {
-        Ok(list) => Json(json!({ "waiting": list.open.len() })).into_response(),
+    match by.agenda.waiting(&by.user).await {
+        Ok(waiting) => Json(json!({ "waiting": waiting })).into_response(),
         Err(e) => refused(shell.lang(), e),
     }
 }

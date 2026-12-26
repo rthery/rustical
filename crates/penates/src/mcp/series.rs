@@ -7,7 +7,8 @@ use caldata::parser::ContentLine;
 use caldata::types::get_proprietary_tzid;
 use caldata::{CalendarInnerData, types::CalDateOrDateTime};
 use chrono::{
-    DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc,
+    DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone,
+    Utc, Weekday,
 };
 use chrono_tz::Tz;
 
@@ -23,6 +24,8 @@ const MAX_LINES: usize = 5000;
 const MAX_SLOTS: u16 = 20_000;
 /// Dates compared before and after a move.
 const COMPARED: u16 = 500;
+/// Longest event read here: chrono panics on dates and lengths far beyond.
+const MAX_LENGTH: TimeDelta = TimeDelta::days(36_525);
 const WEEKDAYS: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
 
 type Result<T> = std::result::Result<T, Why>;
@@ -72,6 +75,15 @@ impl At {
             Form::Zone(tz) => t.with_timezone(&tz).naive_local(),
         };
         Self { wall, form }
+    }
+
+    /// An end in `form`, or in UTC in the second of two same hours, which only that tells.
+    fn ending(t: DateTime<Utc>, form: Form, home: Tz) -> Self {
+        let at = Self::from_utc(t, form, home);
+        if matches!(form, Form::Zone(_)) && at.utc(home) != t {
+            return Self::from_utc(t, Form::Utc, home);
+        }
+        at
     }
 
     const fn date(day: NaiveDate) -> Self {
@@ -143,7 +155,11 @@ impl At {
     fn read(value: &str, l: &ContentLine) -> Result<Self> {
         let value = value.trim();
         if let Ok(day) = NaiveDate::parse_from_str(value, "%Y%m%d") {
-            return Ok(Self::date(day));
+            return if (1..=9999).contains(&day.year()) {
+                Ok(Self::date(day))
+            } else {
+                Err(Why::Unreadable)
+            };
         }
         let (text, utc) = value
             .strip_suffix(['Z', 'z'])
@@ -163,6 +179,9 @@ impl At {
                 })
                 .ok_or(Why::Zone)?,
         };
+        if !(1..=9999).contains(&wall.year()) {
+            return Err(Why::Unreadable);
+        }
         Ok(Self { wall, form })
     }
 
@@ -240,7 +259,7 @@ pub(super) struct Change {
     /// Minutes before the start.
     pub reminders: Option<Vec<i64>>,
     pub when: Option<When>,
-    /// The new rule, or none. An UNTIL is a day.
+    /// The new rule, or none. Its days are those the reader sees, an UNTIL too.
     #[allow(clippy::option_option)]
     pub rule: Option<Option<String>>,
     /// The guests, and the user's address.
@@ -448,8 +467,11 @@ impl Times {
         let end = if let Some(l) = one(lines, "DTEND") {
             At::read(&l.value, l)?
         } else if let Some(l) = one(lines, "DURATION") {
-            let seconds = duration(&l.value).ok_or(Why::Unreadable)?;
-            after(start, TimeDelta::seconds(seconds), start.form, home)?
+            let length = duration(&l.value)
+                .and_then(TimeDelta::try_seconds)
+                .filter(|l| l.abs() <= MAX_LENGTH)
+                .ok_or(Why::Unreadable)?;
+            after(start, length, start.form, home)?
         } else if start.form == Form::Date {
             start.plus(TimeDelta::days(1))?
         } else {
@@ -459,15 +481,33 @@ impl Times {
     }
 
     fn length(self, home: Tz) -> TimeDelta {
-        if self.start.form == Form::Date && self.end.form == Form::Date {
+        // Without a zone, dates last as long as the first one does on any clock.
+        if self.start.form == self.end.form && matches!(self.start.form, Form::Date | Form::Local) {
             self.end.wall - self.start.wall
         } else {
             self.end.utc(home) - self.start.utc(home)
         }
     }
 
+    /// The length on the clock of `form`, which a clock change does not alter.
+    fn on_clock(self, form: Form, home: Tz) -> TimeDelta {
+        let wall = |at: At| {
+            if at.form == Form::Date || form == Form::Date {
+                at.wall
+            } else {
+                At::from_utc(at.utc(home), form, home).wall
+            }
+        };
+        wall(self.end) - wall(self.start)
+    }
+
     /// The same length from `start`, the end written as it was.
     fn from(self, start: At, home: Tz) -> Result<Self> {
+        self.lasting(start, self.length(home), home)
+    }
+
+    /// `length` from `start`, the end written as it was.
+    fn lasting(self, start: At, length: TimeDelta, home: Tz) -> Result<Self> {
         let form = if start.form == Form::Date || self.end.form == Form::Date {
             start.form
         } else {
@@ -475,8 +515,18 @@ impl Times {
         };
         Ok(Self {
             start,
-            end: after(start, self.length(home), form, home)?,
+            end: after(start, length, form, home)?,
         })
+    }
+
+    /// The date at `slot` of a series that lasts this long, as it is shown.
+    fn shown_at(self, slot: At, home: Tz) -> Result<Self> {
+        let mut shown = self.from(slot, home)?;
+        if slot.form == Form::Local {
+            let end = slot.utc(home) + self.length(home);
+            shown.end = At::from_utc(end, Form::Local, home);
+        }
+        Ok(shown)
     }
 
     fn put(self, lines: &mut Vec<ContentLine>, home: Tz) -> Result<()> {
@@ -495,7 +545,10 @@ impl Times {
         write(lines, "DTSTART", self.start);
         let kept = one(lines, "DTEND").is_none()
             && old.start.form == self.start.form
-            && old.length(home) == self.length(home);
+            && old.length(home) == self.length(home)
+            // A DURATION counts the hour that a clock change adds or skips.
+            && (self.start.form != Form::Local
+                || self.end.utc(home) - self.start.utc(home) == self.length(home));
         if !kept {
             put(lines, "DURATION", Vec::new());
             write(lines, "DTEND", self.end);
@@ -505,14 +558,14 @@ impl Times {
 }
 
 fn after(start: At, length: TimeDelta, form: Form, home: Tz) -> Result<At> {
-    if form == Form::Date {
+    if form == Form::Date || (form, start.form) == (Form::Local, Form::Local) {
         return start.plus(length);
     }
     let end = start
         .utc(home)
         .checked_add_signed(length)
         .ok_or(Why::Time)?;
-    Ok(At::from_utc(end, form, home))
+    Ok(At::ending(end, form, home))
 }
 
 /// `when` in `form`, or in its nearest one when the event becomes or stops being all day.
@@ -530,7 +583,7 @@ fn times(when: &When, form: Form, home: Tz) -> Times {
             };
             Times {
                 start: At::from_utc(start, form, home),
-                end: At::from_utc(end, form, home),
+                end: At::ending(end, form, home),
             }
         }
     }
@@ -769,7 +822,7 @@ impl Series {
             }
             let mut lines = self.master.clone();
             Times::read(&lines, home)?
-                .from(slot, home)?
+                .shown_at(slot, home)?
                 .put(&mut lines, home)?;
             for name in ["RRULE", "RDATE", "EXDATE"] {
                 put(&mut lines, name, Vec::new());
@@ -912,27 +965,28 @@ impl Series {
         .value())
     }
 
-    /// The UNTIL of a series whose last day is `day`.
-    fn last_on(&self, day: NaiveDate) -> String {
+    /// The UNTIL of a series in `form` whose last day is `day`, here.
+    fn last_on(&self, day: NaiveDate, form: Form) -> String {
         let wall = day.and_time(NaiveTime::MIN) + TimeDelta::seconds(86_399);
-        let form = self.start.form;
         match form {
             Form::Date => At::date(day).value(),
             Form::Local => At { wall, form }.value(),
             Form::Utc | Form::Zone(_) => {
-                At::from_utc(At { wall, form }.utc(self.home), Form::Utc, self.home).value()
+                At::from_utc(place(wall, self.home), Form::Utc, self.home).value()
             }
         }
     }
 
-    /// Changes every date. `slot` is the date the new time was given for.
+    /// Changes every date. `slot` is the date the change was given for, which gets all of it.
     pub fn change_all(&mut self, slot: At, change: &Change) -> Result<()> {
         let before = self.master.clone();
-        if let Some(when) = &change.when {
-            self.move_all(slot, when)?;
-        }
+        let opened = self.dated.iter().position(|d| d.slot.same(slot, self.home));
+        let slot = match &change.when {
+            Some(when) => self.move_all(slot, opened, when)?,
+            None => slot,
+        };
         match &change.rule {
-            Some(Some(rule)) => self.repeat(&Rule::read(rule))?,
+            Some(Some(rule)) => self.repeat(slot, &Rule::read(rule))?,
             Some(None) => {
                 if !self.dated.is_empty() {
                     return Err(Why::Dates);
@@ -945,15 +999,18 @@ impl Series {
         }
         describe(&mut self.master, change, None)?;
         touch(&mut self.master, change.revises());
-        for d in &mut self.dated {
-            describe(&mut d.lines, change, Some(&before))?;
+        for (i, d) in self.dated.iter_mut().enumerate() {
+            let base = (opened != Some(i)).then_some(before.as_slice());
+            describe(&mut d.lines, change, base)?;
             touch(&mut d.lines, change.revises());
         }
         Ok(())
     }
 
-    /// Moves every date as `slot` moves to `when`, which also gives the length.
-    fn move_all(&mut self, slot: At, when: &When) -> Result<()> {
+    /// Moves every date as the one of `slot`, `opened` when it differs, moves to `when` from
+    /// what it shows. They get longer or shorter by as much. Returns where `slot` is then.
+    #[allow(clippy::too_many_lines)]
+    fn move_all(&mut self, slot: At, opened: Option<usize>, when: &When) -> Result<At> {
         let home = self.home;
         let old = Times::read(&self.master, home)?;
         let new = times(when, self.start.form, home);
@@ -965,66 +1022,122 @@ impl Series {
         if !same_kind && excepted {
             return Err(Why::Dates);
         }
-        let by = if same_kind {
-            new.start.wall - slot.wall
-        } else {
-            new.start.wall - slot.wall.date().and_time(NaiveTime::MIN)
+        let shown = match opened {
+            Some(i) => Times::read(&self.dated[i].lines, home)?,
+            None => old.shown_at(slot, home)?,
         };
-        let base = if same_kind {
-            old.start
+        if (shown.start.form == Form::Date) != (slot.form == Form::Date) {
+            return Err(Why::Dates);
+        }
+        let rule = self.rule();
+        let by_hour = rule.as_ref().is_some_and(|r| {
+            r.has_any(&["BYHOUR", "BYMINUTE", "BYSECOND"]) || r.get("FREQ") == Some("HOURLY")
+        });
+        let (by, length) = if same_kind {
+            let was = At::from_utc(shown.start.utc(home), new.start.form, home);
+            let by = if was == new.start {
+                TimeDelta::zero()
+            } else if opened.is_none() && !by_hour {
+                // A date whose hour a clock change skips shows another one.
+                new.start.wall - slot.wall.date().and_time(old.start.wall.time())
+            } else {
+                new.start.wall - was.wall
+            };
+            let form = new.start.form;
+            let more = new.on_clock(form, home) - shown.on_clock(form, home);
+            (by, old.length(home) + more)
         } else {
-            At {
-                wall: old.start.wall.date().and_time(NaiveTime::MIN),
-                form: new.start.form,
+            let by = new.start.wall - slot.wall.date().and_time(NaiveTime::MIN);
+            (by, new.length(home))
+        };
+        if length < TimeDelta::zero() {
+            return Err(Why::Order);
+        }
+        let base = |at: At| {
+            if same_kind {
+                at
+            } else {
+                At {
+                    wall: at.wall.date().and_time(NaiveTime::MIN),
+                    form: new.start.form,
+                }
             }
         };
-        let start = base.plus(by)?;
-        let days = (start.wall.date() - old.start.wall.date()).num_days();
-        let slots = if self.has("RRULE") {
-            self.slots(None, COMPARED, true)?
+        let target = if same_kind && opened.is_none() && by != TimeDelta::zero() {
+            new.start
         } else {
-            Vec::new()
+            base(slot).plus(by)?
         };
-        let mut steady = true;
-        if let Some(mut rule) = self.rule()
-            && (by != TimeDelta::zero() || !same_kind)
+        let moves = by != TimeDelta::zero() || !same_kind;
+        let monthly = rule
+            .as_ref()
+            .is_some_and(|r| matches!(r.get("FREQ"), Some("MONTHLY" | "YEARLY")));
+        let mut start = base(old.start).plus(by)?;
+        let mut before = Vec::new();
+        let mut by_month = false;
+        if let Some(mut rule) = rule
+            && moves
         {
             if rule.has_any(&["BYHOUR", "BYMINUTE", "BYSECOND"])
                 || (!same_kind && rule.get("FREQ") == Some("HOURLY"))
             {
                 return Err(Why::Rule);
             }
-            steady = shift_days(&mut rule, old.start.wall.date(), days, excepted)?;
-            if let Some(until) = rule.get("UNTIL") {
-                let until = self.moved_until(until, by, days, start.form)?;
-                rule.set("UNTIL", until);
+            let (from, to) = (slot.wall.date(), target.wall.date());
+            by_month = monthly && from != to;
+            if by_month {
+                if excepted {
+                    return Err(Why::Dates);
+                }
+                let shift = MonthShift::new(&mut rule, from, to)?;
+                let first = shift.first(old.start.wall.date(), &rule)?;
+                start.wall = first.and_time(target.wall.time());
+                if let Some(until) = rule.get("UNTIL") {
+                    let until = self.month_until(until, &shift, start)?;
+                    rule.set("UNTIL", until);
+                }
+            } else {
+                before = self.slots(None, COMPARED, true)?;
+                let days = (start.wall.date() - old.start.wall.date()).num_days();
+                shift_days(&mut rule, days)?;
+                if let Some(until) = rule.get("UNTIL") {
+                    let until = self.moved_until(until, by, days, start.form)?;
+                    rule.set("UNTIL", until);
+                }
             }
             put(&mut self.master, "RRULE", vec![line("RRULE", rule.text())]);
         }
-        new.from(start, home)?.put(&mut self.master, home)?;
+        let times_now = if same_kind { old } else { new }.lasting(start, length, home)?;
+        times_now.put(&mut self.master, home)?;
         self.start = start;
-        if same_kind && by != TimeDelta::zero() {
+        if same_kind {
             self.move_dates(by, old)?;
-        } else if new.length(home) != old.length(home) {
-            for d in &mut self.dated {
-                let own = Times::read(&d.lines, home)?;
-                if own.length(home) == old.length(home) {
-                    new.from(own.start, home)?.put(&mut d.lines, home)?;
-                }
-            }
+        }
+        if let Some(i) = opened {
+            let lines = &mut self.dated[i].lines;
+            let form = Times::read(lines, home)?.start.form;
+            times(when, form, home).put(lines, home)?;
+        }
+        if by_month {
+            let now = self.slots(Some(target), MAX_SLOTS, true)?;
+            return if now.iter().any(|s| s.same(target, home)) {
+                Ok(target)
+            } else {
+                Err(Why::Rule)
+            };
+        }
+        if before.is_empty() {
+            return Ok(target);
         }
         // A clock change can move the time of one date, never its day.
-        let moved = if steady && !slots.is_empty() {
-            self.slots(None, COMPARED, true)?
-        } else {
-            return Ok(());
-        };
-        let same = moved.len() == slots.len()
-            && moved.iter().zip(&slots).all(|(m, s)| {
+        let days = (start.wall.date() - old.start.wall.date()).num_days();
+        let now = self.slots(None, COMPARED, true)?;
+        let same = now.len() == before.len()
+            && now.iter().zip(&before).all(|(m, s)| {
                 (m.wall.date() - s.wall.date()).num_days() == days
                     || (same_kind && m.wall == s.wall + by)
             });
-        if same { Ok(()) } else { Err(Why::Rule) }
+        if same { Ok(target) } else { Err(Why::Rule) }
     }
 
     /// Moves the removed dates and those that differ, `by` on the clock of the series.
@@ -1034,7 +1147,16 @@ impl Series {
             if at.form == Form::Date || at.form == Form::Local {
                 return at.plus(by);
             }
-            let on_clock = At::from_utc(at.utc(home), form, home).plus(by)?;
+            let mut on_clock = At::from_utc(at.utc(home), form, home);
+            // A date whose hour a clock change skips is written an hour later.
+            let usual = At {
+                wall: on_clock.wall.date().and_time(old.start.wall.time()),
+                form,
+            };
+            if usual.utc(home) == on_clock.utc(home) {
+                on_clock = usual;
+            }
+            let on_clock = on_clock.plus(by)?;
             Ok(At::from_utc(on_clock.utc(home), at.form, home))
         };
         let length = Times::read(&self.master, home)?;
@@ -1088,14 +1210,7 @@ impl Series {
             .checked_add_signed(TimeDelta::days(days))
             .ok_or(Why::Time)?;
         if form != self.start.form && (form == Form::Date || self.start.form == Form::Date) {
-            let new = Self {
-                start: At { form, ..self.start },
-                head: Vec::new(),
-                master: Vec::new(),
-                dated: Vec::new(),
-                home: self.home,
-            };
-            return Ok(new.last_on(last));
+            return Ok(self.last_on(last, form));
         }
         Ok(match at.form {
             Form::Date => At::date(last),
@@ -1108,16 +1223,46 @@ impl Series {
         .value())
     }
 
-    /// Gives the series another rule. It starts on the first date of it.
-    fn repeat(&mut self, rule: &Rule) -> Result<()> {
+    /// The UNTIL of a series by months that starts at `start` from now on: its last date
+    /// stays the last one.
+    fn month_until(&self, until: &str, shift: &MonthShift, start: At) -> Result<String> {
+        let at = At::read(until, &line("UNTIL", until.to_owned()))?;
+        let slots = self.slots(None, MAX_SLOTS, true)?;
+        let last = slots.last().ok_or(Why::NoDate)?;
+        let day = shift.of_or_before(last.wall.date())?;
+        if at.form == Form::Date || start.form == Form::Date {
+            return Ok(At::date(day).value());
+        }
+        let last = At {
+            wall: day.and_time(start.wall.time()),
+            form: start.form,
+        };
+        Ok(match start.form {
+            Form::Local => last,
+            _ => At::from_utc(last.utc(self.home), Form::Utc, self.home),
+        }
+        .value())
+    }
+
+    /// Gives the series another rule, whose days are those `slot` is seen on. It starts on
+    /// the first date of it.
+    fn repeat(&mut self, slot: At, rule: &Rule) -> Result<()> {
         if self.has("RDATE") {
             return Err(Why::Rule);
         }
         let mut rule = rule.clone();
         if let Some(day) = rule.get("UNTIL") {
             let day = NaiveDate::parse_from_str(day, "%Y%m%d").map_err(|_| Why::Time)?;
-            rule.set("UNTIL", self.last_on(day));
+            rule.set("UNTIL", self.last_on(day, self.start.form));
         }
+        let ahead = days_ahead(slot, self.home);
+        if ahead != 0
+            && let Some(names) = rule.get("BYDAY")
+        {
+            let names = shift_names(names, -ahead)?;
+            rule.set("BYDAY", names);
+        }
+        self.name_day(&mut rule, slot);
         let kept: Vec<At> = if self.dated.is_empty() {
             Vec::new()
         } else {
@@ -1134,13 +1279,9 @@ impl Series {
                 .collect()
         };
         put(&mut self.master, "RRULE", vec![line("RRULE", rule.text())]);
+        self.in_step(&rule, slot)?;
         let first = *self.slots(None, 1, true)?.first().ok_or(Why::NoDate)?;
-        if !first.same(self.start, self.home) {
-            Times::read(&self.master, self.home)?
-                .from(first, self.home)?
-                .put(&mut self.master, self.home)?;
-            self.start = first;
-        }
+        self.start_at(first)?;
         for slot in kept {
             if !self
                 .slots(Some(slot), MAX_SLOTS, false)?
@@ -1152,68 +1293,244 @@ impl Series {
         }
         Ok(())
     }
+
+    fn start_at(&mut self, first: At) -> Result<()> {
+        if !first.same(self.start, self.home) {
+            Times::read(&self.master, self.home)?
+                .from(first, self.home)?
+                .put(&mut self.master, self.home)?;
+            self.start = first;
+        }
+        Ok(())
+    }
+
+    /// "The same day" is that of `slot`, which the start need not share.
+    fn name_day(&self, rule: &mut Rule, slot: At) {
+        let (day, start) = (slot.wall.date(), self.start.wall.date());
+        if rule.has_any(&["BYDAY", "BYMONTHDAY", "BYMONTH"]) {
+            return;
+        }
+        match rule.get("FREQ") {
+            Some("WEEKLY") if day.weekday() != start.weekday() => {
+                rule.set("BYDAY", name(day).to_owned());
+            }
+            Some("MONTHLY") if day.day() != start.day() => {
+                rule.set("BYMONTHDAY", day.day().to_string());
+            }
+            Some("YEARLY") if (day.month(), day.day()) != (start.month(), start.day()) => {
+                rule.set("BYMONTH", day.month().to_string());
+                rule.set("BYMONTHDAY", day.day().to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts a rule of every second week, third month... where it holds `slot`.
+    fn in_step(&mut self, rule: &Rule, slot: At) -> Result<()> {
+        let every: u32 = rule.get("INTERVAL").map_or(Ok(1), str::parse).unwrap_or(1);
+        if every < 2 {
+            return Ok(());
+        }
+        // Where it ends does not matter here.
+        let mut endless = rule.clone();
+        endless.remove("COUNT");
+        endless.remove("UNTIL");
+        let holds = |series: &Self, rule: &Rule, start: At| -> Result<bool> {
+            let probe = Self {
+                master: vec![start.line("DTSTART"), line("RRULE", rule.text())],
+                dated: Vec::new(),
+                start,
+                head: Vec::new(),
+                home: series.home,
+            };
+            let slots = probe.slots(Some(slot), MAX_SLOTS, true)?;
+            Ok(slots.iter().any(|s| s.same(slot, series.home)))
+        };
+        let mut single = endless.clone();
+        single.remove("INTERVAL");
+        if holds(self, &endless, self.start)? || !holds(self, &single, self.start)? {
+            return Ok(());
+        }
+        let start = self.start;
+        for n in 1..every {
+            // From the first day of a period, so that none of the named days is left out.
+            let named = rule.has_any(&["BYDAY", "BYMONTHDAY", "BYMONTH"]);
+            let day = start.wall.date();
+            let day = match rule.get("FREQ") {
+                Some("DAILY") => day.checked_add_days(Days::new(u64::from(n))),
+                Some("WEEKLY") => {
+                    let back = if named {
+                        day.weekday().num_days_from_monday()
+                    } else {
+                        0
+                    };
+                    day.checked_add_days(Days::new(u64::from(n * 7 - back)))
+                }
+                Some("MONTHLY") => day
+                    .checked_add_months(Months::new(n))
+                    .and_then(|d| if named { d.with_day(1) } else { Some(d) }),
+                Some("YEARLY") => day
+                    .checked_add_months(Months::new(n * 12))
+                    .and_then(|d| if named { d.with_ordinal(1) } else { Some(d) }),
+                _ => return Err(Why::Rule),
+            };
+            let at = At {
+                wall: day.ok_or(Why::Time)?.and_time(start.wall.time()),
+                form: start.form,
+            };
+            if holds(self, &endless, at)? {
+                return self.start_at(at);
+            }
+        }
+        Err(Why::Rule)
+    }
 }
 
-/// Moves the days a rule names by `days`. False when the dates no longer follow one another
-/// as before, which a series without exceptions can do.
-fn shift_days(rule: &mut Rule, old: NaiveDate, days: i64, excepted: bool) -> Result<bool> {
+/// How many days later `at` is for the reader than for the event itself.
+pub(super) fn days_ahead(at: At, home: Tz) -> i64 {
+    if at.form == Form::Date {
+        return 0;
+    }
+    let seen = at.utc(home).with_timezone(&home).date_naive();
+    (seen - at.wall.date()).num_days()
+}
+
+/// The weekdays `names` of a rule, `days` later. Those counted in a month cannot be moved.
+fn shift_names(names: &str, days: i64) -> Result<String> {
+    let mut moved: Vec<usize> = names
+        .split(',')
+        .map(|d| {
+            let i = WEEKDAYS.iter().position(|w| *w == d).ok_or(Why::Rule)?;
+            let i = i64::try_from(i).unwrap_or(0);
+            Ok(usize::try_from((i + days).rem_euclid(7)).unwrap_or(0))
+        })
+        .collect::<Result<_>>()?;
+    moved.sort_unstable();
+    let names: Vec<&str> = moved.into_iter().map(|i| WEEKDAYS[i]).collect();
+    Ok(names.join(","))
+}
+
+/// Moves the days a rule names by `days`.
+fn shift_days(rule: &mut Rule, days: i64) -> Result<()> {
     if days == 0 {
-        return Ok(true);
+        return Ok(());
     }
-    let new = old
-        .checked_add_signed(TimeDelta::days(days))
-        .ok_or(Why::Time)?;
-    let index = |d: &str| WEEKDAYS.iter().position(|w| *w == d);
-    match rule.get("FREQ") {
-        Some("DAILY" | "WEEKLY" | "HOURLY") => {
-            if rule.has_any(&["BYMONTH", "BYMONTHDAY", "BYYEARDAY", "BYWEEKNO", "BYSETPOS"]) {
+    if !matches!(rule.get("FREQ"), Some("DAILY" | "WEEKLY" | "HOURLY"))
+        || rule.has_any(&["BYMONTH", "BYMONTHDAY", "BYYEARDAY", "BYWEEKNO", "BYSETPOS"])
+    {
+        return Err(Why::Rule);
+    }
+    if let Some(names) = rule.get("BYDAY") {
+        let names = shift_names(names, days)?;
+        rule.set("BYDAY", names);
+    }
+    Ok(())
+}
+
+/// How the dates of a rule by months or years follow when one of them moves to another day.
+struct MonthShift {
+    months: i64,
+    /// Which weekday of the month, or the day of the month.
+    nth: Option<(i8, Weekday)>,
+    day: u32,
+}
+
+impl MonthShift {
+    /// The rule names the day `from`, and `to` once this returns.
+    fn new(rule: &mut Rule, from: NaiveDate, to: NaiveDate) -> Result<Self> {
+        let yearly = rule.get("FREQ") == Some("YEARLY");
+        if rule.has_any(&["BYYEARDAY", "BYWEEKNO", "BYSETPOS"])
+            || (rule.get("BYMONTH").is_some() != yearly
+                && (!yearly || rule.has_any(&["BYDAY", "BYMONTHDAY"])))
+        {
+            return Err(Why::Rule);
+        }
+        if let Some(day) = rule.get("BYMONTHDAY") {
+            if day != from.day().to_string() {
                 return Err(Why::Rule);
             }
-            if let Some(names) = rule.get("BYDAY") {
-                let mut moved: Vec<usize> = names
-                    .split(',')
-                    .map(|d| {
-                        let i = i64::try_from(index(d).ok_or(Why::Rule)?).unwrap_or(0);
-                        Ok(usize::try_from((i + days).rem_euclid(7)).unwrap_or(0))
-                    })
-                    .collect::<Result<_>>()?;
-                moved.sort_unstable();
-                let names: Vec<&str> = moved.into_iter().map(|i| WEEKDAYS[i]).collect();
-                rule.set("BYDAY", names.join(","));
-            }
-            Ok(true)
+            rule.set("BYMONTHDAY", to.day().to_string());
         }
-        Some("MONTHLY" | "YEARLY") => {
-            if excepted {
-                return Err(Why::Dates);
-            }
-            if rule.has_any(&["BYYEARDAY", "BYWEEKNO", "BYSETPOS"]) {
+        if let Some(month) = rule.get("BYMONTH") {
+            if month != from.month().to_string() {
                 return Err(Why::Rule);
             }
-            if let Some(day) = rule.get("BYMONTHDAY") {
-                if day != old.day().to_string() {
-                    return Err(Why::Rule);
-                }
-                rule.set("BYMONTHDAY", new.day().to_string());
-            }
-            if let Some(month) = rule.get("BYMONTH") {
-                if month != old.month().to_string() {
-                    return Err(Why::Rule);
-                }
-                rule.set("BYMONTH", new.month().to_string());
-            }
-            if let Some(names) = rule.get("BYDAY") {
-                let last = names.starts_with('-');
-                if names != nth_weekday(old, last) {
-                    return Err(Why::Rule);
-                }
-                let last = last && new.day() + 7 > days_in_month(new);
-                rule.set("BYDAY", nth_weekday(new, last));
-            }
-            Ok(false)
+            rule.set("BYMONTH", to.month().to_string());
         }
-        _ => Err(Why::Rule),
+        let mut nth = None;
+        if let Some(names) = rule.get("BYDAY") {
+            let last = names.starts_with('-');
+            if names != nth_weekday(from, last) {
+                return Err(Why::Rule);
+            }
+            // Not every month has a fifth one before the end.
+            let last = last && days_in_month(to) - to.day() < 28;
+            let name = nth_weekday(to, last);
+            let n = name[..name.len() - 2].parse().map_err(|_| Why::Rule)?;
+            nth = Some((n, to.weekday()));
+            rule.set("BYDAY", name);
+        }
+        Ok(Self {
+            months: month_of(to) - month_of(from),
+            nth,
+            day: to.day(),
+        })
     }
+
+    /// The day of this rule in `month`, counted from year 0.
+    fn day_in(&self, month: i64) -> Option<NaiveDate> {
+        let first = NaiveDate::from_ymd_opt(
+            i32::try_from(month.div_euclid(12)).ok()?,
+            u32::try_from(month.rem_euclid(12)).ok()? + 1,
+            1,
+        )?;
+        let day = match self.nth {
+            None => self.day,
+            Some((n, weekday)) if n > 0 => {
+                let to_first = weekday.days_since(first.weekday());
+                to_first + 1 + 7 * (u32::try_from(n).ok()? - 1)
+            }
+            Some((n, weekday)) => {
+                let last = days_in_month(first);
+                let back = first.with_day(last)?.weekday().days_since(weekday);
+                last.checked_sub(back + 7 * (u32::from(n.unsigned_abs()) - 1))?
+            }
+        };
+        first.with_day(day)
+    }
+
+    /// The first day of the moved rule, for one that started on `old`.
+    fn first(&self, old: NaiveDate, rule: &Rule) -> Result<NaiveDate> {
+        let every: i64 = rule.get("INTERVAL").map_or(Ok(1), str::parse).unwrap_or(1);
+        let step = if rule.get("FREQ") == Some("YEARLY") {
+            every.max(1) * 12
+        } else {
+            every.max(1)
+        };
+        // Months without that day are left out: 48 for 29 February, more over 2100.
+        (0..100)
+            .find_map(|n| self.day_in(month_of(old) + self.months + n * step))
+            .ok_or(Why::NoDate)
+    }
+
+    /// The day that `old` moves to, or the end of a month that has no such day.
+    fn of_or_before(&self, old: NaiveDate) -> Result<NaiveDate> {
+        let month = month_of(old) + self.months;
+        self.day_in(month)
+            .or_else(|| {
+                let next = Self {
+                    months: 0,
+                    nth: None,
+                    day: 1,
+                };
+                next.day_in(month + 1)?.pred_opt()
+            })
+            .ok_or(Why::Time)
+    }
+}
+
+fn month_of(day: NaiveDate) -> i64 {
+    i64::from(day.year()) * 12 + i64::from(day.month0())
 }
 
 fn days_in_month(day: NaiveDate) -> u32 {
@@ -1223,9 +1540,13 @@ fn days_in_month(day: NaiveDate) -> u32 {
         .map_or(31, |d| d.day())
 }
 
+fn name(day: NaiveDate) -> &'static str {
+    WEEKDAYS[day.weekday().num_days_from_monday() as usize]
+}
+
 /// Which weekday of its month `day` is, such as `2TU`, or `-1TU` for the last one.
 pub(super) fn nth_weekday(day: NaiveDate, last: bool) -> String {
-    let name = WEEKDAYS[day.weekday().num_days_from_monday() as usize];
+    let name = name(day);
     if last {
         format!("-{}{name}", (days_in_month(day) - day.day()) / 7 + 1)
     } else {

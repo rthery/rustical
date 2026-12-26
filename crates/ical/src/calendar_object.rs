@@ -73,6 +73,9 @@ impl CalendarObject {
     // This is meant for iCalendar data coming from outside that might need to be normalised.
     // For example if timezones are omitted this can be fixed by this function.
     pub fn import(ics: &str, options: Option<ParserOptions>) -> Result<Self, Error> {
+        if crate::is_out_of_range(ics) {
+            return Err(Error::InvalidPropertyValue("too long or too far".into()));
+        }
         let parser =
             IcalObjectParser::from_slice(ics.as_bytes()).with_options(options.unwrap_or_default());
         let inner = parser.expect_one()?;

@@ -31,7 +31,7 @@
     try {
       res = await fetch(`${HOME}/${path}`, { method: "POST", redirect: "manual", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     } catch {
-      return { error: OFFLINE() };
+      return { error: OFFLINE(), lost: true };
     }
     if (res.type === "opaqueredirect") return { error: t("You are signed out. Reload the page.", "Tu es déconnecté. Recharge la page.") };
     const answer = await res.json().catch(() => ({}));
@@ -166,6 +166,16 @@
     open(dialog, near);
   }
 
+  // Mails with one name for all its tries, so that it leaves only once.
+  function mailer(path) {
+    const send = crypto.randomUUID();
+    return async (body) => {
+      const answer = await post(path, { ...body, send });
+      if (answer.lost) answer.error = t("No answer came, so the mail may have left. Once you are back online, press Send again: it won't leave twice.", "Pas de réponse, le mail est peut-être parti. Une fois la connexion revenue, appuie encore sur Envoyer : il ne partira pas deux fois.");
+      return answer;
+    };
+  }
+
   // Asks whether the guests are told, one mail after the other.
   function tell(list) {
     const [first, ...rest] = list;
@@ -174,8 +184,9 @@
     $("[data-invite]", dialog).hidden = first.cancelled;
     $("[data-cancel]", dialog).hidden = !first.cancelled;
     $("[data-who]", dialog).textContent = first.guests.join(", ");
+    const mail = mailer("tell");
     ask(dialog, null, async () => {
-      const answer = await post("tell", { event: { c: first.c, o: first.o }, cancelled: first.cancelled, guests: first.guests });
+      const answer = await mail({ event: { c: first.c, o: first.o }, tag: first.tag, cancelled: first.cancelled, guests: first.guests });
       if (!answer.error) toast(t("Mail sent", "Mail envoyé"));
       return answer;
     });
@@ -488,7 +499,7 @@
       const url = card.closest("dialog") ? undefined : data().home;
       change("delete", JSON.parse(card.dataset.ev), {}, { text, url, locked: locked !== undefined });
     },
-    tell: (b) => tell([{ ...ref(JSON.parse(b.closest(".card-ev").dataset.ev)), cancelled: false, guests: JSON.parse(b.dataset.tell) }]),
+    tell: (b) => tell([{ ...ref(JSON.parse(b.closest(".card-ev").dataset.ev)), tag: b.dataset.version, cancelled: false, guests: JSON.parse(b.dataset.tell) }]),
     look: async (b) => {
       const { error } = await post("look", JSON.parse(b.dataset.look));
       if (error) return toast(error);
@@ -520,8 +531,9 @@
       $("[data-answer]", dialog).textContent = b.textContent;
       $("[data-title]", dialog).textContent = title;
       $("[data-who]", dialog).textContent = who;
+      const mail = mailer("answer");
       ask(dialog, null, async (form) => {
-        const answer = await post("answer", { id, cal: form.elements.cal.value, answer: b.dataset.answer });
+        const answer = await mail({ id, cal: form.elements.cal.value, answer: b.dataset.answer });
         if (!answer.error) {
           sessionStorage.removeItem(WAITING);
           setTimeout(async () => {

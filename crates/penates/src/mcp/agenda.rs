@@ -17,7 +17,7 @@ use rustical_ical::CalendarObject;
 use rustical_store::auth::{AuthenticationProvider, Principal};
 use rustical_store::{
     AddressbookStore, Calendar, CalendarQuery, CalendarReadStore, CalendarStore,
-    CalendarWriteStore, CombinedCalendarStore, PrefixedCalendarStore,
+    CalendarWriteStore, CombinedCalendarStore, Edit, ObjectEdit, PrefixedCalendarStore,
 };
 use serde_json::{Value, json};
 
@@ -31,8 +31,8 @@ use super::{
 use crate::Penates;
 use crate::agenda::{
     Agenda, Answer, Cal, Date, Dates, Detail, Done, Every, Guest, ICONS, Invitation, Invitations,
-    Prefs, Ref, Repeat, Repeats, Result, Save, Scope, Search, Shade, Shared, Tell, Times, User,
-    Why,
+    Mail, Prefs, Ref, Repeat, Repeats, Result, Save, Scope, Search, Shade, Shared, Tell, Times,
+    User, Why,
 };
 
 /// Per person: the icon and shade of each calendar and whether it is hidden, and settings.
@@ -83,14 +83,65 @@ struct Step {
     after: Option<String>,
 }
 
+impl Step {
+    fn changing(cal: &Calendar, id: &str, old: &CalendarObject, after: Option<String>) -> Self {
+        Self {
+            owner: cal.principal.clone(),
+            calendar: cal.id.clone(),
+            object: id.to_owned(),
+            before: Some(old.get_ics().to_owned()),
+            after,
+        }
+    }
+
+    fn edit(&self, back: bool) -> Result<ObjectEdit> {
+        let read =
+            |ics: &str| CalendarObject::from_ics(ics.to_owned()).map_err(|_| Why::Unreadable);
+        let (from, to) = if back {
+            (&self.after, &self.before)
+        } else {
+            (&self.before, &self.after)
+        };
+        let edit = match (from, to) {
+            (Some(old), Some(new)) => Edit::Replace {
+                object: read(new)?,
+                old: old.clone(),
+            },
+            (Some(old), None) => Edit::Trash { old: old.clone() },
+            // What was sent to the guests since is in the trashed copy.
+            (None, Some(_)) if back => Edit::Restore,
+            (None, Some(new)) => Edit::Add(read(new)?),
+            (None, None) => return Err(Why::Internal),
+        };
+        Ok(ObjectEdit {
+            principal: self.owner.clone(),
+            cal_id: self.calendar.clone(),
+            object_id: self.object.clone(),
+            edit,
+        })
+    }
+}
+
+/// Mails remembered per person, so that none leaves twice.
+const MAX_ASKED: usize = 50;
+/// Invitations shown at once.
+const MAX_INVITATIONS: usize = 50;
+
 struct Undoable {
     id: String,
     steps: Vec<Step>,
 }
 
+/// A mail that was asked for: how it ended, `None` until it did.
+struct Asked {
+    send: String,
+    ended: Option<Result<()>>,
+}
+
 struct Pages<AP: AuthenticationProvider, AS> {
     tools: Tools<AP, AS>,
     undo: Mutex<HashMap<i64, VecDeque<Undoable>>>,
+    asked: Mutex<HashMap<i64, VecDeque<Asked>>>,
     /// Each person's own address, asked of the mail service.
     addresses: Mutex<HashMap<i64, (Instant, Option<String>)>>,
 }
@@ -109,6 +160,7 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                 addr: addr_store,
             },
             undo: Mutex::default(),
+            asked: Mutex::default(),
             addresses: Mutex::default(),
         })
     }
@@ -142,6 +194,7 @@ fn database(e: impl std::fmt::Display) -> Why {
 fn mail(e: ToolError) -> Why {
     match e {
         ToolError::Invalid(m) if m.contains("mail account") => Why::Mailbox,
+        ToolError::Invalid(m) if m == invitations::UNSEEN => Why::Unseen,
         ToolError::Invalid(m) => {
             tracing::warn!(reason = %m, "invitation refused");
             Why::Mail
@@ -415,7 +468,9 @@ fn matching(
 }
 
 /// What a rule says, as far as the pages can.
-fn repeat_of(rule: &Rule, start: NaiveDate, zone: Tz) -> Repeat {
+/// `start` is the day of a date for the event itself, `ahead` how many days later it is in
+/// `zone`, where the pages are.
+fn repeat_of(rule: &Rule, start: NaiveDate, ahead: i64, zone: Tz) -> Repeat {
     let mut out = Repeat {
         every: match rule.get("FREQ") {
             Some("DAILY") => Every::Day,
@@ -440,7 +495,10 @@ fn repeat_of(rule: &Rule, start: NaiveDate, zone: Tz) -> Repeat {
         |names| {
             names
                 .split(',')
-                .map(|n| (0_u8..7).find(|i| DAYS[usize::from(*i)] == n))
+                .map(|n| {
+                    let day = (0_i64..).zip(DAYS).find(|(_, d)| *d == n)?.0;
+                    u8::try_from((day + ahead).rem_euclid(7)).ok()
+                })
                 .collect()
         },
     );
@@ -478,7 +536,7 @@ fn repeat_of(rule: &Rule, start: NaiveDate, zone: Tz) -> Repeat {
             }
         }
         (Every::Month | Every::Year, Some(days)) if days.is_empty() && same_day && same_month => {}
-        (Every::Month, None) if !by_date => {
+        (Every::Month, None) if !by_date && ahead == 0 => {
             let name = rule.get("BYDAY").unwrap_or_default();
             if name == nth_weekday(start, false) {
                 out.nth = i8::try_from((start.day() - 1) / 7 + 1).ok();
@@ -841,80 +899,31 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
     }
 
     /// Adds an event under `id`. A copy in the trash of that calendar makes place for it.
-    async fn put(&self, cal: &Calendar, id: &str, object: CalendarObject) -> Result<Step> {
-        let after = object.get_ics().to_owned();
+    async fn adding(&self, cal: &Calendar, id: &str, object: &CalendarObject) -> Result<Step> {
         let trashed = self
             .tools
             .stored_object(cal, object.get_uid())
             .await
             .map_err(why)?;
-        let (id, overwrite) = match trashed {
-            Some((id, _)) => {
-                let live = self
-                    .tools
-                    .cal
-                    .get_object(&cal.principal, &cal.id, &id, false)
-                    .await;
-                if live.is_ok() {
-                    return Err(Why::Changed);
-                }
-                (id, true)
-            }
-            None => (id.to_owned(), false),
-        };
-        self.tools
-            .cal
-            .put_object(&cal.principal, &cal.id, &id, object, overwrite)
-            .await
-            .map_err(store)?;
         Ok(Step {
             owner: cal.principal.clone(),
             calendar: cal.id.clone(),
-            object: id,
+            object: trashed.map_or_else(|| id.to_owned(), |(id, _)| id),
             before: None,
-            after: Some(after),
+            after: Some(object.get_ics().to_owned()),
         })
     }
 
-    async fn replace(
-        &self,
-        cal: &Calendar,
-        id: &str,
-        new: &Series,
-        old: &CalendarObject,
-    ) -> Result<Step> {
-        let object = import_event(&new.text()).map_err(why)?;
-        if object.get_uid() != old.get_uid() {
-            return Err(Why::Unreadable);
+    /// Does all of `steps`, or takes them all back, or changes nothing.
+    async fn write(&self, steps: &[Step], back: bool) -> Result<()> {
+        let mut edits = steps
+            .iter()
+            .map(|s| s.edit(back))
+            .collect::<Result<Vec<_>>>()?;
+        if back {
+            edits.reverse();
         }
-        let after = object.get_ics().to_owned();
-        self.tools
-            .cal
-            .replace_object(&cal.principal, &cal.id, id, object, old.get_ics(), false)
-            .await
-            .map_err(store)?;
-        Ok(Step {
-            owner: cal.principal.clone(),
-            calendar: cal.id.clone(),
-            object: id.to_owned(),
-            before: Some(old.get_ics().to_owned()),
-            after: Some(after),
-        })
-    }
-
-    async fn trash(&self, cal: &Calendar, id: &str, old: &CalendarObject) -> Result<Step> {
-        self.tools
-            .cal
-            .delete_object(&cal.principal, &cal.id, id, true)
-            .await
-            .map_err(store)?;
-        Ok(Step {
-            owner: cal.principal.clone(),
-            calendar: cal.id.clone(),
-            object: id.to_owned(),
-            before: Some(old.get_ics().to_owned()),
-            after: None,
-        })
+        self.tools.cal.write_all(edits).await.map_err(store)
     }
 
     async fn create(&self, user: &User, p: &Principal, save: Save) -> Result<Done> {
@@ -978,11 +987,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         series.change_all(slot, &change)?;
         series.restart();
         let object = import_event(&series.text()).map_err(why)?;
-        let step = self.put(&cal, &uid, object).await?;
+        let steps = vec![self.adding(&cal, &uid, &object).await?];
+        self.write(&steps, false).await?;
         tracing::info!(user = user.id, calendar = %calendar_id(&cal), "event created on the pages");
         let made = Ref {
             cal: calendar_id(&cal),
-            object: step.object.clone(),
+            object: steps[0].object.clone(),
             key: String::new(),
         };
         let tell = change
@@ -991,11 +1001,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
             .map(|(guests, _)| Tell {
                 c: made.cal.clone(),
                 o: made.object.clone(),
+                tag: invitations::version(object.get_ics()),
                 cancelled: false,
                 guests,
             });
         Ok(Done {
-            undo: self.remember(user.id, vec![step]),
+            undo: self.remember(user.id, steps),
             tell: tell.into_iter().collect(),
             event: Some(made),
         })
@@ -1056,9 +1067,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
             Some(Some(new)) => {
                 let new = rule_of(new, first)?;
                 let kept = old_rule.is_some_and(|old| {
-                    let day = shown.on().0;
-                    let written = repeat_of(&Rule::read(&new), first, zone);
-                    let had = repeat_of(&old, day, zone);
+                    let at = slot.unwrap_or_else(|| series.start());
+                    let ahead = super::series::days_ahead(at, zone);
+                    let written = repeat_of(&Rule::read(&new), first, 0, zone);
+                    let had = repeat_of(&old, at.wall.date(), ahead, zone);
                     had.every != Every::Other && written == had
                 });
                 (!kept).then_some(Some(new))
@@ -1171,37 +1183,22 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         let mut steps = Vec::with_capacity(2);
         if let Some(target) = &target {
             let moved = import_event(&series.text()).map_err(why)?;
-            let step = self.put(target, &event_ref.object, moved).await?;
+            let step = self.adding(target, &event_ref.object, &moved).await?;
             done.event = Some(Ref {
                 cal: calendar_id(target),
                 object: step.object.clone(),
                 key: event_ref.key.clone(),
             });
             steps.push(step);
-            match self.trash(&cal, &event_ref.object, &object).await {
-                Ok(step) => steps.push(step),
-                Err(e) => {
-                    self.reverse(&steps).await?;
-                    return Err(e);
-                }
-            }
+            steps.push(Step::changing(&cal, &event_ref.object, &object, None));
         } else {
             if let Some(tail) = &tail {
                 let rest = import_event(&tail.text()).map_err(why)?;
-                let id = rest.get_uid().to_owned();
-                steps.push(self.put(&cal, &id, rest).await?);
+                steps.push(self.adding(&cal, rest.get_uid(), &rest).await?);
             }
-            match self
-                .replace(&cal, &event_ref.object, &series, &object)
-                .await
-            {
-                Ok(step) => steps.push(step),
-                Err(e) => {
-                    self.reverse(&steps).await?;
-                    return Err(e);
-                }
-            }
+            steps.push(rewrite(&cal, &event_ref.object, &series, &object)?);
         }
+        self.write(&steps, false).await?;
         tracing::info!(user = user.id, calendar = %calendar_id(&cal), "event changed on the pages");
         if change.revises() || change.guests.is_some() {
             done.tell = self.to_tell(me.as_deref(), &steps, &object, &change);
@@ -1244,9 +1241,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
                 .filter(|g| !now.contains(g) && told.contains(g))
                 .cloned()
                 .collect();
+            let version = invitations::version(object.get_ics());
             let tell = |cancelled, guests: Vec<String>| Tell {
                 c: format!("{}/{}", step.owner, step.calendar),
                 o: step.object.clone(),
+                tag: version.clone(),
                 cancelled,
                 guests,
             };
@@ -1264,55 +1263,22 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         out
     }
 
-    /// Takes `steps` back, the last one first. Refuses when something changed since.
-    async fn reverse(&self, steps: &[Step]) -> Result<()> {
-        for s in steps.iter().rev() {
-            let live = match self
-                .tools
-                .cal
-                .get_object(&s.owner, &s.calendar, &s.object, false)
-                .await
-            {
-                Ok(object) => Some(object),
-                Err(rustical_store::Error::NotFound) => None,
-                Err(e) => return Err(store(e)),
-            };
-            if live.as_ref().map(CalendarObject::get_ics) != s.after.as_deref() {
-                return Err(Why::Changed);
-            }
-            match (&s.before, &s.after) {
-                (Some(before), Some(after)) => {
-                    let object =
-                        CalendarObject::from_ics(before.clone()).map_err(|_| Why::Unreadable)?;
-                    self.tools
-                        .cal
-                        .replace_object(&s.owner, &s.calendar, &s.object, object, after, false)
-                        .await
-                }
-                (Some(_), None) => {
-                    self.tools
-                        .cal
-                        .restore_object(&s.owner, &s.calendar, &s.object)
-                        .await
-                }
-                (None, _) => {
-                    self.tools
-                        .cal
-                        .delete_object(&s.owner, &s.calendar, &s.object, true)
-                        .await
-                }
-            }
-            .map_err(store)?;
-        }
-        Ok(())
-    }
-
     /// Checks `cal` is one the person sees.
     async fn seen(&self, user: &User, cal: &str) -> Result<(String, String)> {
         let p = self.principal(user).await?;
         let cal = self.tools.calendar(&p, cal).await.map_err(|_| Why::Gone)?;
         Ok((cal.principal, cal.id))
     }
+}
+
+/// The object `id` as `new`.
+fn rewrite(cal: &Calendar, id: &str, new: &Series, old: &CalendarObject) -> Result<Step> {
+    let object = import_event(&new.text()).map_err(why)?;
+    if object.get_uid() != old.get_uid() {
+        return Err(Why::Unreadable);
+    }
+    let after = Some(object.get_ics().to_owned());
+    Ok(Step::changing(cal, id, old, after))
 }
 
 /// `value` as it is stored, `None` when it was left out.
@@ -1736,25 +1702,33 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
             zone: value_tz(&master.dtstart.0).filter(|tz| *tz != zone),
             link: raw_prop(&occ, "URL").filter(|u| is_web(u)),
             repeat: raw_prop(master, "RRULE").map(|r| {
-                let first = event_ref.key.is_empty().then(|| date.on().0);
-                let slot = occ.get_recurid().map(|r| At::typed(&r.0).utc(zone));
-                let day = slot.map_or_else(|| date.on().0, |t| t.with_timezone(&zone).date_naive());
-                repeat_of(&Rule::read(&r), first.unwrap_or(day), zone)
+                let first = At::typed(&master.dtstart.0);
+                let at = occ.get_recurid().map_or(first, |r| At::typed(&r.0));
+                // Some apps name the dates in UTC.
+                let at = At::from_utc(at.utc(zone), first.form, zone);
+                let ahead = super::series::days_ahead(at, zone);
+                repeat_of(&Rule::read(&r), at.wall.date(), ahead, zone)
             }),
             reminders: known,
             other_reminders,
             free: raw_prop(&occ, "TRANSP").is_some_and(|t| t.eq_ignore_ascii_case("TRANSPARENT")),
             guests,
             organizer: organizer_address
+                .clone()
                 .filter(|_| !ours)
                 .map(|a| match organizer_name {
                     Some(name) if name != a => format!("{name} ({})", short(&a)),
                     _ => short(&a),
                 }),
+            sent_by: raw_prop(&occ, invitations::SENDER)
+                .or_else(|| raw_prop(master, invitations::SENDER))
+                .map(|a| short(a.trim_start_matches("mailto:")))
+                .filter(|a| !ours && Some(a) != organizer_address.as_ref()),
             unverified: origin,
             locked,
             deletable: !cals[index].read_only,
             untold,
+            version: invitations::version(object.get_ics()),
             date,
         })
     }
@@ -1802,13 +1776,12 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
             };
             stays.then_some(series)
         };
-        let step = match &left {
-            Some(series) => {
-                self.replace(&cal, &event_ref.object, series, &object)
-                    .await?
-            }
-            None => self.trash(&cal, &event_ref.object, &object).await?,
-        };
+        let id = &event_ref.object;
+        let steps = vec![match &left {
+            Some(series) => rewrite(&cal, id, series, &object)?,
+            None => Step::changing(&cal, id, &object, None),
+        }];
+        self.write(&steps, false).await?;
         tracing::info!(user = user.id, calendar = %calendar_id(&cal), "event deleted on the pages");
         let mut tell = Vec::new();
         if self.tools.penates.nuntium_uid.is_some() && me.is_some() && organizer(master) == me {
@@ -1817,11 +1790,17 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
             let (guests, removed): (Vec<_>, Vec<_>) =
                 told(master).into_iter().partition(|g| now.contains(g));
             let removed = if left.is_none() { removed } else { Vec::new() };
+            let after = steps[0]
+                .after
+                .as_deref()
+                .unwrap_or_else(|| object.get_ics());
+            let version = invitations::version(after);
             for guests in [guests, removed] {
                 if !guests.is_empty() {
                     tell.push(Tell {
                         c: calendar_id(&cal),
                         o: event_ref.object.clone(),
+                        tag: version.clone(),
                         cancelled: left.is_none(),
                         guests,
                     });
@@ -1829,7 +1808,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
             }
         }
         Ok(Done {
-            undo: self.remember(user.id, vec![step]),
+            undo: self.remember(user.id, steps),
             tell,
             event: None,
         })
@@ -1853,57 +1832,30 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
                 .await
                 .map_err(|_| Why::ReadOnly)?;
         }
-        self.reverse(&steps).await
+        self.write(&steps, true).await
     }
 
-    async fn tell(
-        &self,
-        user: &User,
-        event_ref: &Ref,
-        cancelled: bool,
-        guests: &[String],
-    ) -> Result<()> {
-        let p = self.principal(user).await?;
-        let cal = self
-            .tools
-            .writable_calendar(&p, &event_ref.cal)
+    async fn tell(&self, user: &User, mail: &Mail) -> Result<()> {
+        self.once(user.id, &mail.send, self.mail_guests(user, mail))
             .await
-            .map_err(|_| Why::ReadOnly)?;
-        super::id_arg(&event_ref.object, "o").map_err(|_| Why::Gone)?;
-        let object = self
-            .tools
-            .cal
-            .get_object(&cal.principal, &cal.id, &event_ref.object, true)
-            .await
-            .map_err(store)?;
-        let sent = self
-            .tools
-            .tell_guests(&Self::caller(user), &cal, &object, cancelled, guests)
-            .await
-            .map_err(mail)?;
-        if sent["sent"] == json!(true) {
-            Ok(())
-        } else {
-            Err(Why::MailUnsure)
-        }
+    }
+
+    async fn waiting(&self, user: &User) -> Result<usize> {
+        let zone = self.zone(user).await?;
+        let list = self.received(user).await?;
+        Ok(waiting(&list, zone).count())
     }
 
     async fn invitations(&self, user: &User) -> Result<Invitations> {
-        if self.tools.penates.nuntium_uid.is_none() {
-            return Err(Why::Mailbox);
-        }
         let zone = self.zone(user).await?;
-        let list = self.waiting(user).await?;
+        let list = self.received(user).await?;
         let mut out = Invitations {
             partial: list["complete"] != json!(true),
             open: Vec::new(),
         };
         let cals = self.calendars(user).await?;
-        for v in list["open"].as_array().into_iter().flatten().take(50) {
+        for (v, (start, end, days)) in waiting(&list, zone) {
             let word = |name: &str| short(v[name].as_str().unwrap_or_default());
-            let Some((start, end, days)) = shown_times(v, zone) else {
-                continue;
-            };
             let from = word("organizer_name");
             let address = word("organizer");
             let mut invitation = Invitation {
@@ -1919,6 +1871,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
                 } else {
                     from
                 },
+                sent_by: Some(word("sent_by")).filter(|by| *by != address),
                 address,
                 verified: v["verified"] == json!(true),
                 answerable: v["answerable"] == json!(true),
@@ -1938,8 +1891,129 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
         Ok(out)
     }
 
-    async fn answer(&self, user: &User, id: &str, cal: &str, answer: Answer) -> Result<()> {
-        let list = self.waiting(user).await?;
+    async fn answer(
+        &self,
+        user: &User,
+        id: &str,
+        cal: &str,
+        answer: Answer,
+        send: &str,
+    ) -> Result<()> {
+        self.once(user.id, send, self.mail_answer(user, id, cal, answer))
+            .await
+    }
+
+    async fn people(&self, user: &User, query: &str) -> Result<Vec<(String, String)>> {
+        let found = self
+            .tools
+            .contacts_search(&Self::caller(user), json!({"query": query, "limit": 20}))
+            .await
+            .map_err(why)?
+            .structured
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for c in found["contacts"].as_array().into_iter().flatten() {
+            for address in c["emails"].as_array().into_iter().flatten() {
+                if let Some(address) = address.as_str().filter(|a| a.contains('@')) {
+                    out.push((
+                        short(c["name"].as_str().unwrap_or_default()),
+                        short(address),
+                    ));
+                }
+            }
+        }
+        out.truncate(8);
+        Ok(out)
+    }
+}
+
+impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
+    /// How the mail `send` ended when it was asked for before, else keeps that it is now.
+    fn asked(&self, user: i64, send: &str) -> Option<Result<()>> {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = asked.entry(user).or_default();
+        let known = list.iter().find(|a| a.send == send);
+        let known = known.map(|a| a.ended.unwrap_or(Err(Why::MailUnsure)));
+        if known.is_none() {
+            if list.len() >= MAX_ASKED {
+                list.pop_front();
+            }
+            list.push_back(Asked {
+                send: send.to_owned(),
+                ended: None,
+            });
+        }
+        drop(asked);
+        known
+    }
+
+    /// A mail that did not leave for sure may be asked for again.
+    fn ended(&self, user: i64, send: &str, ended: Result<()>) {
+        let left = matches!(ended, Ok(()) | Err(Why::MailUnsure | Why::NotKept));
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let list = asked.entry(user).or_default();
+        if !left {
+            list.retain(|a| a.send != send);
+        } else if let Some(known) = list.iter_mut().find(|a| a.send == send) {
+            known.ended = Some(ended);
+        }
+        drop(asked);
+    }
+
+    /// Runs `mail` unless `send` was asked for already, whose end is told instead.
+    async fn once(
+        &self,
+        user: i64,
+        send: &str,
+        mail: impl Future<Output = Result<()>> + Send,
+    ) -> Result<()> {
+        let fits = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+        if !(1..=64).contains(&send.len()) || !send.bytes().all(fits) {
+            return Err(Why::Text);
+        }
+        if let Some(known) = self.asked(user, send) {
+            return known;
+        }
+        let ended = mail.await;
+        self.ended(user, send, ended);
+        ended
+    }
+
+    async fn mail_guests(&self, user: &User, mail: &Mail) -> Result<()> {
+        let p = self.principal(user).await?;
+        let cal = self
+            .tools
+            .writable_calendar(&p, &mail.event.cal)
+            .await
+            .map_err(|_| Why::ReadOnly)?;
+        super::id_arg(&mail.event.object, "o").map_err(|_| Why::Gone)?;
+        let object = self
+            .tools
+            .cal
+            .get_object(&cal.principal, &cal.id, &mail.event.object, true)
+            .await
+            .map_err(store)?;
+        let sent = self
+            .tools
+            .tell_guests(
+                &Self::caller(user),
+                &cal,
+                &object,
+                mail.cancelled,
+                &mail.guests,
+                &mail.tag,
+            )
+            .await
+            .map_err(self::mail)?;
+        if sent["sent"] == json!(true) {
+            Ok(())
+        } else {
+            Err(Why::MailUnsure)
+        }
+    }
+
+    async fn mail_answer(&self, user: &User, id: &str, cal: &str, answer: Answer) -> Result<()> {
+        let list = self.received(user).await?;
         let v = list["open"]
             .as_array()
             .into_iter()
@@ -1986,32 +2060,10 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
         }
     }
 
-    async fn people(&self, user: &User, query: &str) -> Result<Vec<(String, String)>> {
-        let found = self
-            .tools
-            .contacts_search(&Self::caller(user), json!({"query": query, "limit": 20}))
-            .await
-            .map_err(why)?
-            .structured
-            .unwrap_or_default();
-        let mut out = Vec::new();
-        for c in found["contacts"].as_array().into_iter().flatten() {
-            for address in c["emails"].as_array().into_iter().flatten() {
-                if let Some(address) = address.as_str().filter(|a| a.contains('@')) {
-                    out.push((
-                        short(c["name"].as_str().unwrap_or_default()),
-                        short(address),
-                    ));
-                }
-            }
+    async fn received(&self, user: &User) -> Result<Value> {
+        if self.tools.penates.nuntium_uid.is_none() {
+            return Err(Why::Mailbox);
         }
-        out.truncate(8);
-        Ok(out)
-    }
-}
-
-impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
-    async fn waiting(&self, user: &User) -> Result<Value> {
         let list = self
             .tools
             .invitations_list(&Self::caller(user), json!({}))
@@ -2022,6 +2074,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
 }
 
 type Shows = (NaiveDateTime, NaiveDateTime, Option<(NaiveDate, NaiveDate)>);
+
+/// The invitations of a list that the pages show.
+fn waiting(list: &Value, zone: Tz) -> impl Iterator<Item = (&Value, Shows)> {
+    let open = list["open"].as_array().into_iter().flatten();
+    open.filter_map(move |v| Some((v, shown_times(v, zone)?)))
+        .take(MAX_INVITATIONS)
+}
 
 /// The times of an invitation as [`invitations`] lists it.
 fn shown_times(v: &Value, zone: Tz) -> Option<Shows> {
@@ -2122,7 +2181,7 @@ mod tests {
             ),
             ("FREQ=HOURLY", Every::Other, vec![], None),
         ] {
-            let r = repeat_of(&Rule::read(rule), day, Tz::UTC);
+            let r = repeat_of(&Rule::read(rule), day, 0, Tz::UTC);
             assert_eq!(
                 (r.every, r.weekdays, r.nth),
                 (every, weekdays, nth),

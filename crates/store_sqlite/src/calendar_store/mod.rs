@@ -5,7 +5,9 @@ use caldata::parser::ParserError;
 use chrono::{DateTime, TimeDelta};
 use regex::Regex;
 use rustical_ical::{CalendarObject, CalendarObjectType};
-use rustical_store::calendar_store::{CalendarQuery, CalendarReadStore, CalendarWriteStore};
+use rustical_store::calendar_store::{
+    CalendarQuery, CalendarReadStore, CalendarWriteStore, Edit, ObjectEdit,
+};
 use rustical_store::synctoken::format_synctoken;
 use rustical_store::{
     Calendar, CalendarMetadata, CalendarStorePruneDeleted, CollectionMetadata, Error,
@@ -666,6 +668,67 @@ impl SqliteCalendarStore {
         Ok(())
     }
 
+    async fn replace_object_impl<'e, E: Executor<'e, Database = Sqlite>>(
+        executor: E,
+        principal: &str,
+        cal_id: &str,
+        object_id: &str,
+        object: &CalendarObject,
+        old: &str,
+        deleted: bool,
+    ) -> Result<(), Error> {
+        let inner = object.get_inner().get_inner();
+        let first_occurence = inner
+            .get_first_occurence()
+            .as_ref()
+            .map(DateTime::date_naive);
+        let replaced = sqlx::query(
+            "UPDATE calendarobjects SET uid = ?, ics = ?, first_occurence = date(?), last_occurence = date(?), etag = ?, object_type = ?, updated_at = datetime() WHERE (principal, cal_id, id) = (?, ?, ?) AND ics = ? AND (deleted_at IS NOT NULL) = ?",
+        )
+        .bind(object.get_uid())
+        .bind(object.get_ics())
+        .bind(first_occurence)
+        .bind(inner.get_last_occurence())
+        .bind(object.get_etag())
+        .bind(object.get_object_type() as u8)
+        .bind(principal)
+        .bind(cal_id)
+        .bind(object_id)
+        .bind(old)
+        .bind(deleted)
+        .execute(executor)
+        .await
+        .map_err(crate::Error::from)?;
+        if replaced.rows_affected() == 0 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
+    /// Puts an object in the trash when it holds `old`, or takes it out of it (`None`).
+    async fn trash_or_restore_impl<'e, E: Executor<'e, Database = Sqlite>>(
+        executor: E,
+        principal: &str,
+        cal_id: &str,
+        object_id: &str,
+        old: Option<&str>,
+    ) -> Result<(), Error> {
+        let trash = "UPDATE calendarobjects SET deleted_at = datetime(), updated_at = datetime() WHERE (principal, cal_id, id) = (?, ?, ?) AND deleted_at IS NULL AND ics = ?";
+        let restore = "UPDATE calendarobjects SET deleted_at = NULL, updated_at = datetime() WHERE (principal, cal_id, id) = (?, ?, ?) AND deleted_at IS NOT NULL";
+        let mut query = sqlx::query(if old.is_some() { trash } else { restore })
+            .bind(principal)
+            .bind(cal_id)
+            .bind(object_id);
+        if let Some(old) = old {
+            query = query.bind(old);
+        }
+        let done = query.execute(executor).await.map_err(crate::Error::from)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     #[instrument]
     async fn delete_object_impl<'e, E: Executor<'e, Database = Sqlite>>(
         executor: E,
@@ -1113,31 +1176,10 @@ impl CalendarWriteStore for SqliteCalendarStore {
         if calendar.subscription_url.is_some() {
             return Err(Error::ReadOnly);
         }
-        let inner = object.get_inner().get_inner();
-        let first_occurence = inner
-            .get_first_occurence()
-            .as_ref()
-            .map(DateTime::date_naive);
-        let replaced = sqlx::query(
-            "UPDATE calendarobjects SET uid = ?, ics = ?, first_occurence = date(?), last_occurence = date(?), etag = ?, object_type = ?, updated_at = datetime() WHERE (principal, cal_id, id) = (?, ?, ?) AND ics = ? AND (deleted_at IS NOT NULL) = ?",
+        Self::replace_object_impl(
+            &mut *tx, principal, cal_id, object_id, &object, old, deleted,
         )
-        .bind(object.get_uid())
-        .bind(object.get_ics())
-        .bind(first_occurence)
-        .bind(inner.get_last_occurence())
-        .bind(object.get_etag())
-        .bind(object.get_object_type() as u8)
-        .bind(principal)
-        .bind(cal_id)
-        .bind(object_id)
-        .bind(old)
-        .bind(deleted)
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::Error::from)?;
-        if replaced.rows_affected() == 0 {
-            return Err(Error::Changed);
-        }
+        .await?;
         if deleted {
             tx.commit().await.map_err(crate::Error::from)?;
             return Ok(());
@@ -1150,6 +1192,57 @@ impl CalendarWriteStore for SqliteCalendarStore {
             CollectionOperationInfo::Content { sync_token },
             calendar.push_topic,
         );
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
+    async fn write_all(&self, edits: Vec<ObjectEdit>) -> Result<(), Error> {
+        let mut tx = self
+            .db
+            .begin_with(BEGIN_IMMEDIATE)
+            .await
+            .map_err(crate::Error::from)?;
+        // The last state of each calendar, told to the phones once all is written.
+        let mut told: Vec<(String, String)> = Vec::with_capacity(edits.len());
+        for e in &edits {
+            let (principal, cal_id, id) = (&e.principal, &e.cal_id, &e.object_id);
+            let calendar = Self::get_calendar_impl(&mut *tx, principal, cal_id, false).await?;
+            if calendar.subscription_url.is_some() {
+                return Err(Error::ReadOnly);
+            }
+            let operation = match &e.edit {
+                Edit::Add(object) => {
+                    match Self::get_object_impl(&mut *tx, principal, cal_id, id, false).await {
+                        Ok(_) => return Err(Error::Changed),
+                        Err(Error::NotFound) => {}
+                        Err(e) => return Err(e),
+                    }
+                    Self::put_object_impl(&mut *tx, principal, cal_id, id, object, true).await?;
+                    ChangeOperation::Add
+                }
+                Edit::Replace { object, old } => {
+                    Self::replace_object_impl(&mut *tx, principal, cal_id, id, object, old, false)
+                        .await?;
+                    ChangeOperation::Add
+                }
+                Edit::Trash { old } => {
+                    Self::trash_or_restore_impl(&mut *tx, principal, cal_id, id, Some(old)).await?;
+                    ChangeOperation::Delete
+                }
+                Edit::Restore => {
+                    Self::trash_or_restore_impl(&mut *tx, principal, cal_id, id, None).await?;
+                    ChangeOperation::Add
+                }
+            };
+            let token =
+                Self::log_object_operation(&mut tx, principal, cal_id, id, operation).await?;
+            told.retain(|(topic, _)| *topic != calendar.push_topic);
+            told.push((calendar.push_topic, token));
+        }
+        tx.commit().await.map_err(crate::Error::from)?;
+        for (topic, sync_token) in told {
+            self.send_push_notification(CollectionOperationInfo::Content { sync_token }, topic);
+        }
         Ok(())
     }
 

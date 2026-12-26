@@ -19,6 +19,8 @@ pub enum Why {
     Gone,
     /// Another app or person changed it since the page was read.
     Changed,
+    /// It changed since the person saw what the guests would get.
+    Unseen,
     /// The calendar cannot be changed here.
     ReadOnly,
     /// Someone else organizes the event.
@@ -54,7 +56,7 @@ impl Why {
     /// Whether opening the event again can help.
     #[must_use]
     pub const fn is_conflict(self) -> bool {
-        matches!(self, Self::Changed)
+        matches!(self, Self::Changed | Self::Unseen)
     }
 
     #[must_use]
@@ -68,6 +70,10 @@ impl Why {
             Self::Changed => (
                 "This event changed meanwhile, so nothing was saved. Open it again to see it as it is now.",
                 "Cet événement a changé entre-temps, rien n'a donc été enregistré. Rouvre-le pour le voir tel qu'il est.",
+            ),
+            Self::Unseen => (
+                "This event changed meanwhile, so nothing was sent. Open it again to see it as it is now.",
+                "Cet événement a changé entre-temps, rien n'a donc été envoyé. Rouvre-le pour le voir tel qu'il est.",
             ),
             Self::ReadOnly => (
                 "Nobody can change this calendar here.",
@@ -407,6 +413,8 @@ pub struct Detail {
     pub guests: Vec<Guest>,
     /// Who organizes it, when it is someone else.
     pub organizer: Option<String>,
+    /// The address it was mailed from, when it is not the organizer's.
+    pub sent_by: Option<String>,
     pub unverified: bool,
     /// Why it cannot be changed.
     pub locked: Option<Why>,
@@ -414,6 +422,8 @@ pub struct Detail {
     pub deletable: bool,
     /// Guests who were not told about it as it is.
     pub untold: usize,
+    /// What a mail to them would say, for [`Mail::tag`].
+    pub version: String,
 }
 
 /// Which dates a change is for.
@@ -502,7 +512,23 @@ fn given<'de, D: serde::Deserializer<'de>>(
 pub struct Tell {
     pub c: String,
     pub o: String,
+    /// For [`Mail::tag`].
+    pub tag: String,
     /// It is off: they get a cancellation.
+    pub cancelled: bool,
+    pub guests: Vec<String>,
+}
+
+/// A mail to guests that the person asked for.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mail {
+    pub event: Ref,
+    /// What the event said when the person was asked.
+    pub tag: String,
+    /// Names this request: asked again, it does not leave again.
+    pub send: String,
+    #[serde(default)]
     pub cancelled: bool,
     pub guests: Vec<String>,
 }
@@ -529,6 +555,8 @@ pub struct Invitation {
     pub repeats: bool,
     pub from: String,
     pub address: String,
+    /// Who mailed it, when it is not the organizer.
+    pub sent_by: Option<String>,
     /// The mail came from there for sure.
     pub verified: bool,
     pub answerable: bool,
@@ -584,16 +612,19 @@ pub trait Agenda: Send + Sync {
     async fn delete(&self, user: &User, event: &Ref, tag: &str, scope: Scope) -> Result<Done>;
     async fn undo(&self, user: &User, change: &str) -> Result<()>;
     /// Mails the guests of `event`, as the person asked.
-    async fn tell(
+    async fn tell(&self, user: &User, mail: &Mail) -> Result<()>;
+    async fn invitations(&self, user: &User) -> Result<Invitations>;
+    /// How many invitations wait, without what is on at the same time.
+    async fn waiting(&self, user: &User) -> Result<usize>;
+    /// Mails the answer and puts the event in `cal`. `send` is as in [`Mail::send`].
+    async fn answer(
         &self,
         user: &User,
-        event: &Ref,
-        cancelled: bool,
-        guests: &[String],
+        invitation: &str,
+        cal: &str,
+        answer: Answer,
+        send: &str,
     ) -> Result<()>;
-    async fn invitations(&self, user: &User) -> Result<Invitations>;
-    /// Mails the answer and puts the event in `cal`.
-    async fn answer(&self, user: &User, invitation: &str, cal: &str, answer: Answer) -> Result<()>;
     /// Names and addresses of contacts that match.
     async fn people(&self, user: &User, query: &str) -> Result<Vec<(String, String)>>;
 }

@@ -7,7 +7,7 @@ use rustical_store::{
     Addressbook, Calendar, CalendarMetadata, CalendarStorePruneDeleted, CollectionMetadata, Error,
     PrefixedCalendarStore,
     addressbook_store::AddressbookReadStore,
-    calendar_store::{CalendarReadStore, CalendarWriteStore},
+    calendar_store::{CalendarReadStore, CalendarWriteStore, ObjectEdit},
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, Sqlite};
@@ -475,6 +475,11 @@ impl CalendarWriteStore for SqliteAddressbookStore {
         _old: &str,
         _deleted: bool,
     ) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+
+    #[instrument(skip_all)]
+    async fn write_all(&self, _edits: Vec<ObjectEdit>) -> Result<(), Error> {
         Err(Error::ReadOnly)
     }
 

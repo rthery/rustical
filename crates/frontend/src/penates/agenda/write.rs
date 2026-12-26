@@ -79,21 +79,16 @@ pub async fn undo(shell: Shell, by: Signed, body: Body<Undo>) -> Response {
     nothing(&shell, by.agenda.undo(&by.user, &body.undo).await)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tell {
-    event: Ref,
-    #[serde(default)]
-    cancelled: bool,
-    guests: Vec<String>,
+/// Lets a mail finish when the browser hangs up, so that what left is known.
+async fn sending(
+    mail: impl Future<Output = agenda::Result<()>> + Send + 'static,
+) -> agenda::Result<()> {
+    tokio::spawn(mail).await.unwrap_or(Err(Why::MailUnsure))
 }
 
-pub async fn tell(shell: Shell, by: Signed, body: Body<Tell>) -> Response {
+pub async fn tell(shell: Shell, by: Signed, body: Body<agenda::Mail>) -> Response {
     let body = read!(shell, body);
-    let result = by
-        .agenda
-        .tell(&by.user, &body.event, body.cancelled, &body.guests)
-        .await;
+    let result = sending(async move { by.agenda.tell(&by.user, &body).await }).await;
     nothing(&shell, result)
 }
 
@@ -111,6 +106,7 @@ pub struct AnswerTo {
     id: String,
     cal: String,
     answer: Said,
+    send: String,
 }
 
 pub async fn answer(shell: Shell, by: Signed, body: Body<AnswerTo>) -> Response {
@@ -120,7 +116,12 @@ pub async fn answer(shell: Shell, by: Signed, body: Body<AnswerTo>) -> Response 
         Said::Maybe => Answer::Maybe,
         Said::No => Answer::No,
     };
-    let result = by.agenda.answer(&by.user, &body.id, &body.cal, said).await;
+    let result = sending(async move {
+        by.agenda
+            .answer(&by.user, &body.id, &body.cal, said, &body.send)
+            .await
+    })
+    .await;
     nothing(&shell, result)
 }
 

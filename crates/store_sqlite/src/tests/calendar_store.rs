@@ -5,7 +5,7 @@ mod tests {
     use rustical_ical::CalendarObject;
     use rustical_store::{
         Calendar, CalendarMetadata, CalendarReadStore, CalendarStorePruneDeleted,
-        CalendarWriteStore,
+        CalendarWriteStore, Edit, Error, ObjectEdit,
     };
 
     const CALENDAR_OBJECT_ICS: &str = r"
@@ -251,5 +251,104 @@ END:VCALENDAR";
                 .expect_err("nothing was written")
                 .is_not_found()
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn several_objects_are_written_together_or_not_at_all(
+        #[future]
+        #[from(test_store_context)]
+        context: TestStoreContext,
+    ) {
+        let TestStoreContext { cal_store, .. } = context.await;
+        for id in ["home", "work"] {
+            let cal = Calendar {
+                principal: "user".to_string(),
+                timezone_id: None,
+                deleted_at: None,
+                meta: CalendarMetadata::default(),
+                id: id.to_string(),
+                synctoken: 0,
+                subscription_url: None,
+                push_topic: id.to_string(),
+                components: vec![],
+            };
+            cal_store.insert_calendar(cal).await.unwrap();
+        }
+        let object = |title: &str| {
+            let ics = CALENDAR_OBJECT_ICS
+                .trim_start()
+                .replace("iCal Event", title);
+            CalendarObject::from_ics(ics).unwrap()
+        };
+        let text = |title: &str| object(title).get_ics().to_owned();
+        let edit = |cal: &str, edit: Edit| ObjectEdit {
+            principal: "user".into(),
+            cal_id: cal.into(),
+            object_id: "a".into(),
+            edit,
+        };
+        let titles = async || {
+            let mut out = vec![];
+            for cal in ["home", "work"] {
+                for (_, o) in cal_store.get_objects("user", cal).await.unwrap() {
+                    let ics = o.get_ics();
+                    let title = ics.lines().find_map(|l| l.strip_prefix("SUMMARY:"));
+                    out.push(format!("{cal} {}", title.unwrap()));
+                }
+            }
+            out
+        };
+        cal_store
+            .put_object("user", "home", "a", object("One"), false)
+            .await
+            .unwrap();
+
+        // A phone saved in between: the move changes neither calendar.
+        cal_store
+            .put_object("user", "home", "a", object("Two"), true)
+            .await
+            .unwrap();
+        let moved = |old: &str| {
+            vec![
+                edit("work", Edit::Add(object(old))),
+                edit("home", Edit::Trash { old: text(old) }),
+            ]
+        };
+        let refused = cal_store.write_all(moved("One")).await;
+        assert!(matches!(refused, Err(Error::Changed)), "{refused:?}");
+        assert_eq!(titles().await, ["home Two"]);
+        let token = cal_store.get_calendar("user", "work", false).await.unwrap();
+        assert_eq!(token.synctoken, 0);
+
+        cal_store.write_all(moved("Two")).await.unwrap();
+        assert_eq!(titles().await, ["work Two"]);
+        // Nothing is added over a live object, nor restored when it is not in the trash.
+        for e in [Edit::Add(object("Three")), Edit::Restore] {
+            let refused = cal_store.write_all(vec![edit("work", e)]).await;
+            assert!(matches!(refused, Err(Error::Changed)), "{refused:?}");
+        }
+
+        // Taken back, unless one of the two changed.
+        let back = || {
+            vec![
+                edit("home", Edit::Restore),
+                edit("work", Edit::Trash { old: text("Two") }),
+            ]
+        };
+        cal_store
+            .put_object("user", "work", "a", object("Four"), true)
+            .await
+            .unwrap();
+        assert!(cal_store.write_all(back()).await.is_err());
+        assert_eq!(titles().await, ["work Four"]);
+        let old = text("Four");
+        let object = object("Two");
+        cal_store
+            .write_all(vec![edit("work", Edit::Replace { object, old })])
+            .await
+            .unwrap();
+        cal_store.write_all(back()).await.unwrap();
+        assert_eq!(titles().await, ["home Two"]);
     }
 }

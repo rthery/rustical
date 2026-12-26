@@ -9,6 +9,32 @@ pub struct CalendarQuery {
     pub time_end: Option<NaiveDate>,
 }
 
+/// What [`CalendarWriteStore::write_all`] does to one object. `old` is the text it must
+/// still hold.
+#[derive(Debug, Clone)]
+pub enum Edit {
+    /// Adds it. Only a copy in the trash may have its place.
+    Add(CalendarObject),
+    Replace {
+        object: CalendarObject,
+        old: String,
+    },
+    /// Puts it in the trash.
+    Trash {
+        old: String,
+    },
+    /// Takes it out of the trash as it is there.
+    Restore,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectEdit {
+    pub principal: String,
+    pub cal_id: String,
+    pub object_id: String,
+    pub edit: Edit,
+}
+
 #[async_trait]
 pub trait CalendarReadStore: Send + Sync + 'static {
     async fn get_calendar(
@@ -126,6 +152,9 @@ pub trait CalendarWriteStore: Send + Sync + 'static {
         old: &str,
         deleted: bool,
     ) -> Result<(), Error>;
+    /// Does all of `edits`, or none: [`Error::Changed`] when an object is no longer as one
+    /// of them says.
+    async fn write_all(&self, edits: Vec<ObjectEdit>) -> Result<(), Error>;
     async fn delete_object(
         &self,
         principal: &str,

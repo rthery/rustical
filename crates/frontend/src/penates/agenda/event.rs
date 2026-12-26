@@ -12,7 +12,8 @@ use serde::Deserialize;
 
 use super::super::{Shell, icon, note, plural, t};
 use super::{
-    Ctx, EventQuery, HOME, Place, Signed, View, day_of, event_url, failed, grid, page, words,
+    Ctx, EventQuery, HOME, Place, Signed, View, day_of, event_url, failed, grid, others::sent_by,
+    page, words,
 };
 
 /// What the server saves at most; longer texts of other apps are not edited here.
@@ -162,13 +163,14 @@ fn guests(ctx: &Ctx, d: &Detail) -> Markup {
             div class="muted small" { (sentence.join(", ")) }
             @if let Some(organizer) = &d.organizer {
                 div class="muted small" { (t(l, "Organized by ", "Organisé par ")) (organizer) }
+                @if let Some(by) = &d.sent_by { div class="small" { (sent_by(l, by)) } }
                 @if d.unverified { div class="muted small" { (t(l, "Nothing proves that this mail came from them.", "Rien ne prouve que ce mail vient de cette personne.")) } }
             }
             ul class="guests" { @for g in &d.guests { (guest(l, g)) } }
             @if d.untold > 0 && ctx.has_mail && d.locked.is_none() {
                 div class="untold" {
                     span class="small" { (t(l, "Some guests were not told yet.", "Des invités ne sont pas encore prévenus.")) }
-                    button class="btn btn--secondary btn--s" type="button" data-tell=(serde_json::json!(untold)) { (icon("send")) (t(l, "Send the invitation", "Envoyer l'invitation")) }
+                    button class="btn btn--secondary btn--s" type="button" data-tell=(serde_json::json!(untold)) data-version=(d.version) { (icon("send")) (t(l, "Send the invitation", "Envoyer l'invitation")) }
                 }
             }
         }))
