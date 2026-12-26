@@ -35,7 +35,8 @@ use crate::agenda::{
     User, Why,
 };
 
-/// Per person: the icon and shade of each calendar and whether it is hidden, and settings.
+/// Per person: the icon and shade of each calendar and whether it is hidden, settings, and the
+/// mails asked for.
 pub const SCHEMA: &str = "
 CREATE TABLE calendar_look (
     user_id INTEGER NOT NULL,
@@ -53,6 +54,13 @@ CREATE TABLE calendar_prefs (
     length INTEGER NOT NULL,
     reminder INTEGER
 ) STRICT;
+CREATE TABLE mail_asked (
+    user_id INTEGER NOT NULL,
+    send TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    ended INTEGER NOT NULL,
+    PRIMARY KEY (user_id, send)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// Longest range of dates of one page.
@@ -122,8 +130,12 @@ impl Step {
     }
 }
 
-/// Mails remembered per person, so that none leaves twice.
-const MAX_ASKED: usize = 50;
+/// How long a mail that was asked for is remembered.
+const ASKED_DAYS: i64 = 30;
+/// How it ended, in `mail_asked`. One that a stop cut short stays unsure.
+const UNSURE: i64 = 0;
+const LEFT: i64 = 1;
+const NOT_KEPT: i64 = 2;
 /// Invitations shown at once.
 const MAX_INVITATIONS: usize = 50;
 
@@ -132,16 +144,9 @@ struct Undoable {
     steps: Vec<Step>,
 }
 
-/// A mail that was asked for: how it ended, `None` until it did.
-struct Asked {
-    send: String,
-    ended: Option<Result<()>>,
-}
-
 struct Pages<AP: AuthenticationProvider, AS> {
     tools: Tools<AP, AS>,
     undo: Mutex<HashMap<i64, VecDeque<Undoable>>>,
-    asked: Mutex<HashMap<i64, VecDeque<Asked>>>,
     /// Each person's own address, asked of the mail service.
     addresses: Mutex<HashMap<i64, (Instant, Option<String>)>>,
 }
@@ -160,7 +165,6 @@ impl<AP: AuthenticationProvider> Penates<AP> {
                 addr: addr_store,
             },
             undo: Mutex::default(),
-            asked: Mutex::default(),
             addresses: Mutex::default(),
         })
     }
@@ -1842,13 +1846,13 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
 
     async fn waiting(&self, user: &User) -> Result<usize> {
         let zone = self.zone(user).await?;
-        let list = self.received(user).await?;
+        let list = self.received(user, false).await?;
         Ok(waiting(&list, zone).count())
     }
 
     async fn invitations(&self, user: &User) -> Result<Invitations> {
         let zone = self.zone(user).await?;
-        let list = self.received(user).await?;
+        let list = self.received(user, false).await?;
         let mut out = Invitations {
             partial: list["complete"] != json!(true),
             open: Vec::new(),
@@ -1898,9 +1902,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
         cal: &str,
         answer: Answer,
         send: &str,
+        again: bool,
     ) -> Result<()> {
-        self.once(user.id, send, self.mail_answer(user, id, cal, answer))
-            .await
+        self.once(
+            user.id,
+            send,
+            self.mail_answer(user, id, cal, answer, again),
+        )
+        .await
     }
 
     async fn people(&self, user: &User, query: &str) -> Result<Vec<(String, String)>> {
@@ -1929,35 +1938,68 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Agenda for Pages<AP, AS> 
 
 impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
     /// How the mail `send` ended when it was asked for before, else keeps that it is now.
-    fn asked(&self, user: i64, send: &str) -> Option<Result<()>> {
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = asked.entry(user).or_default();
-        let known = list.iter().find(|a| a.send == send);
-        let known = known.map(|a| a.ended.unwrap_or(Err(Why::MailUnsure)));
-        if known.is_none() {
-            if list.len() >= MAX_ASKED {
-                list.pop_front();
-            }
-            list.push_back(Asked {
-                send: send.to_owned(),
-                ended: None,
-            });
-        }
-        drop(asked);
-        known
+    async fn asked(&self, user: i64, send: &str) -> Result<Option<Result<()>>> {
+        let send = send.to_owned();
+        let now = Utc::now().timestamp();
+        let known = self
+            .tools
+            .penates
+            .db
+            .write(move |c| -> penates_core::Result<Option<i64>> {
+                c.prepare_cached("DELETE FROM mail_asked WHERE at < ?1")?
+                    .execute([now - ASKED_DAYS * 24 * 60 * 60])?;
+                let known = c
+                    .prepare_cached(
+                        "SELECT ended FROM mail_asked WHERE user_id = ?1 AND send = ?2",
+                    )?
+                    .query_row(params![user, send], |r| r.get(0))
+                    .optional()?;
+                if known.is_none() {
+                    c.prepare_cached(
+                        "INSERT INTO mail_asked (user_id, send, at, ended) VALUES (?1, ?2, ?3, ?4)",
+                    )?
+                    .execute(params![user, send, now, UNSURE])?;
+                }
+                Ok(known)
+            })
+            .await
+            .map_err(database)?;
+        Ok(known.map(|ended| match ended {
+            LEFT => Ok(()),
+            NOT_KEPT => Err(Why::NotKept),
+            _ => Err(Why::MailUnsure),
+        }))
     }
 
     /// A mail that did not leave for sure may be asked for again.
-    fn ended(&self, user: i64, send: &str, ended: Result<()>) {
-        let left = matches!(ended, Ok(()) | Err(Why::MailUnsure | Why::NotKept));
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = asked.entry(user).or_default();
-        if !left {
-            list.retain(|a| a.send != send);
-        } else if let Some(known) = list.iter_mut().find(|a| a.send == send) {
-            known.ended = Some(ended);
+    async fn ended(&self, user: i64, send: &str, ended: Result<()>) {
+        let ended = match ended {
+            Ok(()) => Some(LEFT),
+            Err(Why::NotKept) => Some(NOT_KEPT),
+            Err(Why::MailUnsure) => return,
+            Err(_) => None,
+        };
+        let send = send.to_owned();
+        let kept = self
+            .tools
+            .penates
+            .db
+            .write(move |c| -> penates_core::Result<usize> {
+                Ok(match ended {
+                    Some(ended) => c
+                        .prepare_cached(
+                            "UPDATE mail_asked SET ended = ?3 WHERE user_id = ?1 AND send = ?2",
+                        )?
+                        .execute(params![user, send, ended])?,
+                    None => c
+                        .prepare_cached("DELETE FROM mail_asked WHERE user_id = ?1 AND send = ?2")?
+                        .execute(params![user, send])?,
+                })
+            })
+            .await;
+        if let Err(e) = kept {
+            tracing::error!(error = %e, user, "the end of a mail was not kept");
         }
-        drop(asked);
     }
 
     /// Runs `mail` unless `send` was asked for already, whose end is told instead.
@@ -1971,11 +2013,11 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         if !(1..=64).contains(&send.len()) || !send.bytes().all(fits) {
             return Err(Why::Text);
         }
-        if let Some(known) = self.asked(user, send) {
+        if let Some(known) = self.asked(user, send).await? {
             return known;
         }
         let ended = mail.await;
-        self.ended(user, send, ended);
+        self.ended(user, send, ended).await;
         ended
     }
 
@@ -2012,8 +2054,15 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         }
     }
 
-    async fn mail_answer(&self, user: &User, id: &str, cal: &str, answer: Answer) -> Result<()> {
-        let list = self.received(user).await?;
+    async fn mail_answer(
+        &self,
+        user: &User,
+        id: &str,
+        cal: &str,
+        answer: Answer,
+        again: bool,
+    ) -> Result<()> {
+        let list = self.received(user, again).await?;
         let v = list["open"]
             .as_array()
             .into_iter()
@@ -2060,13 +2109,14 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Pages<AP, AS> {
         }
     }
 
-    async fn received(&self, user: &User) -> Result<Value> {
+    /// What came by mail, with the invitations answered already when `answered`.
+    async fn received(&self, user: &User, answered: bool) -> Result<Value> {
         if self.tools.penates.nuntium_uid.is_none() {
             return Err(Why::Mailbox);
         }
         let list = self
             .tools
-            .invitations_list(&Self::caller(user), json!({}))
+            .list_invitations(&Self::caller(user), json!({}), answered)
             .await
             .map_err(mail)?;
         Ok(list.structured.unwrap_or_default())

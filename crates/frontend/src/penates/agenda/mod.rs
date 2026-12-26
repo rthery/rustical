@@ -548,7 +548,9 @@ pub fn failed(shell: &Shell, by: &Signed, why: Why) -> Response {
 
 /// The answer to a change that was refused.
 pub fn refused(l: Lang, why: Why) -> Response {
-    let body = serde_json::json!({ "error": why.text(l), "changed": why.is_conflict() });
+    let body = serde_json::json!({
+        "error": why.text(l), "changed": why.is_conflict(), "unsure": why == Why::MailUnsure,
+    });
     (status(why), Json(body)).into_response()
 }
 

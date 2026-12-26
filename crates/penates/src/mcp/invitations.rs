@@ -1684,6 +1684,16 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
         caller: &McpCaller,
         arguments: Value,
     ) -> Result<ToolOutput, ToolError> {
+        self.list_invitations(caller, arguments, false).await
+    }
+
+    /// [`Self::invitations_list`], with those answered already in `open` when `answered`.
+    pub(super) async fn list_invitations(
+        &self,
+        caller: &McpCaller,
+        arguments: Value,
+        answered: bool,
+    ) -> Result<ToolOutput, ToolError> {
         let a: ListArgs = args(arguments)?;
         let days = match a.since.as_deref() {
             Some(since) => (Utc::now().date_naive() - date_arg(since, "since")?)
@@ -1756,7 +1766,7 @@ impl<AP: AuthenticationProvider, AS: AddressbookStore> Tools<AP, AS> {
                 // A shared calendar's event is for answers only, as `invitation_respond`
                 // looks in the user's own.
                 let known = stored.get(uid).filter(|s| s.cal.principal == p.id);
-                open_entry(r, request, known, taken.contains(uid), &me)
+                open_entry(r, request, known, taken.contains(uid), &me, answered)
             })
             .collect();
         listed.sort_by_key(|(start, _)| *start);
@@ -2050,16 +2060,18 @@ fn cancelled_entry(
     })
 }
 
-/// An invitation for the list with its start, `None` once answered or over.
+/// An invitation for the list with its start, `None` once over, or answered unless those are
+/// asked for.
 fn open_entry(
     received: &Received,
     request: &Request,
     known: Option<&Stored>,
     taken: bool,
     me: &str,
+    answered: bool,
 ) -> Option<(chrono::DateTime<Utc>, Value)> {
     let foreign = taken || known.is_some_and(|s| !s.trusts(&request.organizer, &request.sender));
-    if known.is_some_and(|s| !foreign && s.answered(request, me)) {
+    if !answered && known.is_some_and(|s| !foreign && s.answered(request, me)) {
         return None;
     }
     let (master, overrides) = typed(&request.object)?;

@@ -719,6 +719,49 @@ fn a_month_rule_follows_the_date_that_was_moved() {
 }
 
 #[test]
+fn a_month_rule_never_skips_months_it_had() {
+    let ics = |start: &str, rule: &str| {
+        plain_series(
+            &format!(";TZID=Europe/Paris:{start}T090000"),
+            "DURATION:PT1H",
+            &format!("RRULE:{rule}\r\n"),
+        )
+    };
+    // The fourth Tuesday of July, moved to its last Wednesday.
+    let fourth = ics("20260728", "FREQ=MONTHLY;BYDAY=4TU");
+    let to = moved(on(2026, 7, 29), (9, 0), (10, 0));
+    let mut s = series(&fourth);
+    s.change_all(slot(on(2026, 7, 28), 9, 0), &to).unwrap();
+    assert!(s.text().contains("BYDAY=-1WE"), "{}", s.text());
+    let after = dates(&s.text(), 150);
+    assert_eq!(after[0], "07-29 09:00 07-29 10:00 P");
+    assert_eq!(after[1], "08-26 09:00 08-26 10:00 P");
+    assert_eq!(after[2], "09-30 09:00 09-30 10:00 P");
+
+    // No day of the month stands for the 29th in February.
+    let refused = |start: NaiveDate, rule: &str, to: NaiveDate| {
+        let text = ics(&start.format("%Y%m%d").to_string(), rule);
+        let to = moved(to, (9, 0), (10, 0));
+        let done = series(&text).change_all(slot(start, 9, 0), &to);
+        assert_eq!(done, Err(Why::Fewer), "{rule}");
+    };
+    refused(on(2026, 7, 28), "FREQ=MONTHLY", on(2026, 7, 29));
+    refused(
+        on(2026, 7, 28),
+        "FREQ=MONTHLY;BYMONTHDAY=28",
+        on(2026, 7, 31),
+    );
+    refused(on(2028, 2, 28), "FREQ=YEARLY", on(2028, 2, 29));
+    // Every July has a 31st.
+    let mut s = series(&ics("20260728", "FREQ=YEARLY"));
+    s.change_all(
+        slot(on(2026, 7, 28), 9, 0),
+        &moved(on(2026, 7, 31), (9, 0), (10, 0)),
+    )
+    .unwrap();
+}
+
+#[test]
 fn days_of_a_rule_are_those_the_reader_sees() {
     // Monday at 18:00 in Los Angeles is Tuesday at 3:00 in Paris.
     let ics = plain_series(
@@ -1099,6 +1142,7 @@ fn random_changes(seed: u64, rounds: u32) {
         match changed {
             Ok(()) => {}
             Err(Why::Rule | Why::Dates | Why::Order | Why::NoDate) => continue,
+            Err(Why::Fewer) if monthly && asked.start.wall.day() > 28 => continue,
             Err(e) => panic!("{e:?} {context}"),
         }
         done[scope] += 1;
@@ -1110,6 +1154,28 @@ fn random_changes(seed: u64, rounds: u32) {
             .collect();
         now.sort_by_key(|s| s.start);
         let context = format!("{context}\nbecame\n{}", texts.join("\n"));
+
+        // As many dates over two years, unless the rule skipped months before.
+        let ends = ics.contains("COUNT=") || ics.contains("UNTIL=");
+        if scope > 0 && !ends && asked.start.wall.date() != opened.start.date() {
+            let count = |text: &str, from: NaiveDate| {
+                let month = |d: NaiveDate| i64::from(d.year()) * 12 + i64::from(d.month0());
+                let until = from.and_time(NaiveTime::MIN).and_utc() + TimeDelta::days(800);
+                let dates = seen(text, form, until);
+                let slots = dates.iter().map(|s| s.slot.wall.date());
+                let years = slots.filter(|d| *d >= from && month(*d) < month(from) + 24);
+                years.collect::<std::collections::BTreeSet<_>>()
+            };
+            if monthly {
+                let first = if split { slot } else { before[0].slot };
+                let old = count(&ics, first.wall.date());
+                let new = count(&texts[0], now_first(&texts[0], form));
+                let skipped = old.len() < 24 && !ics.contains("INTERVAL=2") || old.len() < 12;
+                assert!(new.len() >= old.len(), "fewer dates\n{context}");
+                assert!(skipped || new.len() == old.len(), "more dates\n{context}");
+                assert!(!texts[0].contains("BYDAY=5"), "{context}");
+            }
+        }
 
         // The date that was opened takes place when asked. A night with a clock change may end
         // an hour off, as the nights of a series all last as long.
@@ -1181,6 +1247,12 @@ fn random_changes(seed: u64, rounds: u32) {
     for (d, t) in done.iter().zip(tried) {
         assert!(*d > t / 2, "too many refused: {done:?} of {tried:?}");
     }
+}
+
+/// The first date of a series.
+fn now_first(ics: &str, form: Form) -> NaiveDate {
+    let start = series(ics).start;
+    At::from_utc(start.utc(Paris), form, Paris).wall.date()
 }
 
 fn had_own_length(ics: &str, s: &Seen) -> bool {

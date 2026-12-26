@@ -650,7 +650,7 @@ pub fn dialogs(ctx: &Ctx) -> Markup {
                     (error_line())
                     div class="dialog__actions" {
                         button class="btn btn--ghost" type="button" data-close { (t(l, "Send nothing", "Ne rien envoyer")) }
-                        button class="btn btn--primary" type="submit" { (icon("send")) (t(l, "Send", "Envoyer")) }
+                        button class="btn btn--primary" type="submit" data-first { (icon("send")) (t(l, "Send", "Envoyer")) } (send_again(l))
                     }
                 }
             }
@@ -661,7 +661,7 @@ pub fn dialogs(ctx: &Ctx) -> Markup {
                     p class="muted small" { (t(l, "It goes by mail to", "Elle part par mail à")) " " span data-who {} ". " (t(l, "The event goes in this calendar:", "L'événement va dans cet agenda :")) }
                     div class="fact" { (cal_field(ctx, "", "grow", &html! {})) }
                     (error_line())
-                    div class="dialog__actions" { (cancel) button class="btn btn--primary" type="submit" { (icon("send")) (t(l, "Send", "Envoyer")) } }
+                    div class="dialog__actions" { (cancel) button class="btn btn--primary" type="submit" data-first { (icon("send")) (t(l, "Send", "Envoyer")) } (send_again(l)) }
                 }
             }
         }
@@ -674,6 +674,11 @@ pub fn look_url(cal: &str) -> String {
         "{HOME}/calendar?c={}",
         utf8_percent_encode(cal, NON_ALPHANUMERIC)
     )
+}
+
+/// Shown instead of "Send" once a mail may have left.
+fn send_again(l: Lang) -> Markup {
+    html! { button class="btn btn--primary" type="submit" data-anyway hidden { (icon("send")) (t(l, "Send again anyway", "Renvoyer quand même")) } }
 }
 
 #[cfg(test)]

@@ -1042,3 +1042,126 @@ async fn guests_get_only_what_the_person_saw_and_once() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
+
+/// The mail that the person was asked about in `made`.
+fn asked(tell: &Value, tag: &Value, send: &str) -> Value {
+    json!({"event": {"c": tell["c"], "o": tell["o"]}, "tag": tag, "send": send,
+           "cancelled": tell["cancelled"], "guests": tell["guests"]})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mail_that_may_have_left_can_be_sent_again_on_purpose() {
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    let unsure = |on: bool| {
+        ctx.mail.lock().unwrap().refusal = on.then_some("the mail may have left");
+    };
+    let made = done(
+        a,
+        &cookie,
+        "save",
+        json!({"cal": "ann/home", "title": "Party", "times": timed("2035-06-12", 1200, 1320),
+               "guests": ["bob@example.net", "dan@example.net"]}),
+    )
+    .await;
+    // The invitation, a guest taken off, then the event itself cancelled.
+    let mut tell = made["tell"][0].clone();
+    for (step, method) in ["REQUEST", "CANCEL", "CANCEL"].into_iter().enumerate() {
+        let before = ctx.sent().len();
+        let body = |send: &str| asked(&tell, &tell["tag"], &format!("{send}-{step}"));
+        unsure(true);
+        let (status, answer) = post(a, &cookie, "tell", body("one")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(answer["unsure"], true, "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains("twice"));
+        unsure(false);
+        let (_, answer) = post(a, &cookie, "tell", body("one")).await;
+        assert_eq!(answer["unsure"], true, "{answer}");
+        assert_eq!(ctx.sent().len(), before);
+        done(a, &cookie, "tell", body("two")).await;
+        let sent = ctx.sent();
+        assert_eq!(sent.len(), before + 1, "step {step}");
+        assert_eq!(sent[before]["method"], method);
+
+        let object = tell["o"].as_str().unwrap();
+        let path = format!("/event?c=ann%2Fhome&o={object}");
+        if step == 2 {
+            break;
+        }
+        let event = event_on(&open(a, &cookie, &path).await.text, "Party");
+        let next = if step == 0 {
+            let guests = json!({"guests": ["bob@example.net"]});
+            done(a, &cookie, "save", save(&event, guests)).await
+        } else {
+            let body = json!({"event": target(&event), "tag": event["tag"]});
+            done(a, &cookie, "delete", body).await
+        };
+        let list = next["tell"].as_array().unwrap();
+        tell = list
+            .iter()
+            .find(|t| t["cancelled"] == true)
+            .unwrap()
+            .clone();
+    }
+
+    // An answer to an invitation too, which is no longer in the list by then.
+    let id = ctx.receive("bob@example.net", "REQUEST", LUNCH);
+    let body = |send: &str| json!({"id": id, "cal": "ann/home", "answer": "yes", "send": send});
+    unsure(true);
+    let (_, answer) = post(a, &cookie, "answer", body("three")).await;
+    assert_eq!(answer["unsure"], true, "{answer}");
+    unsure(false);
+    let before = ctx.sent().len();
+    let (status, _) = post(a, &cookie, "answer", body("four")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut again = body("five");
+    again["again"] = json!(true);
+    done(a, &cookie, "answer", again).await;
+    assert_eq!(ctx.sent().len(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_send_a_mail_twice() {
+    use rustical_penates::agenda::{Mail, Why};
+
+    let (ctx, cookie) = paris().await;
+    let a = &ctx.app;
+    let made = done(
+        a,
+        &cookie,
+        "save",
+        json!({"cal": "ann/home", "title": "Party", "times": timed("2035-06-12", 1200, 1320),
+               "guests": ["bob@example.net"]}),
+    )
+    .await;
+    let tell = &made["tell"][0];
+    done(a, &cookie, "tell", asked(tell, &tell["tag"], "one")).await;
+    ctx.mail.lock().unwrap().refusal = Some("the mail may have left");
+    let (_, answer) = post(a, &cookie, "tell", asked(tell, &tell["tag"], "two")).await;
+    assert!(answer["error"].is_string());
+    ctx.mail.lock().unwrap().refusal = None;
+    assert_eq!(ctx.sent().len(), 1);
+
+    let person = |id, name: &str| penates_core::auth::User {
+        id,
+        name: name.into(),
+        display_name: name.into(),
+        role: penates_core::auth::Role::Member,
+    };
+    let user = person(1, "ann");
+    let restarted = ctx
+        .penates
+        .agenda(ctx.addr_store.clone(), ctx.cal_store.clone());
+    let mail = |send| serde_json::from_value::<Mail>(asked(tell, &tell["tag"], send)).unwrap();
+    assert_eq!(restarted.tell(&user, &mail("one")).await, Ok(()));
+    assert_eq!(
+        restarted.tell(&user, &mail("two")).await,
+        Err(Why::MailUnsure)
+    );
+    assert_eq!(ctx.sent().len(), 1);
+    // The names of someone else are theirs.
+    let bob = person(2, "bob");
+    assert!(restarted.tell(&bob, &mail("one")).await.is_err());
+    restarted.tell(&user, &mail("three")).await.unwrap();
+    assert_eq!(ctx.sent().len(), 2);
+}

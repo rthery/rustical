@@ -107,6 +107,8 @@ pub struct AnswerTo {
     cal: String,
     answer: Said,
     send: String,
+    #[serde(default)]
+    again: bool,
 }
 
 pub async fn answer(shell: Shell, by: Signed, body: Body<AnswerTo>) -> Response {
@@ -118,7 +120,7 @@ pub async fn answer(shell: Shell, by: Signed, body: Body<AnswerTo>) -> Response 
     };
     let result = sending(async move {
         by.agenda
-            .answer(&by.user, &body.id, &body.cal, said, &body.send)
+            .answer(&by.user, &body.id, &body.cal, said, &body.send, body.again)
             .await
     })
     .await;

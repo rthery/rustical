@@ -36,7 +36,7 @@
     if (res.type === "opaqueredirect") return { error: t("You are signed out. Reload the page.", "Tu es déconnecté. Recharge la page.") };
     const answer = await res.json().catch(() => ({}));
     if (res.ok) return answer;
-    return { changed: answer.changed, error: answer.error || t("That didn't work. Try again.", "Ça n'a pas marché. Réessaie.") };
+    return { changed: answer.changed, unsure: answer.unsure, error: answer.error || t("That didn't work. Try again.", "Ça n'a pas marché. Réessaie.") };
   }
 
   // A page of the calendar, or null when the browser must open it itself.
@@ -150,16 +150,28 @@
     open(dialog, near);
   }
 
+  // A mail that may have left is sent again only by a button that says so.
+  function offerAgain(form, on) {
+    const again = $("[data-anyway]", form);
+    if (!again) return;
+    again.hidden = !on;
+    $("[data-first]", form).hidden = on;
+    // Not on this button: a second Enter must not send.
+    if (on) $("[data-close]", form).focus();
+  }
+
   // Sends the form of a dialog, which stays open and says why when it is refused.
   function ask(dialog, near, send) {
     const form = $("form", dialog);
     fail(form, "");
+    offerAgain(form, false);
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (form.ariaBusy) return;
       form.ariaBusy = "true";
       const answer = await send(form);
       form.ariaBusy = null;
+      if (answer.unsure) offerAgain(form, true);
       if (answer.error) return fail(form, answer.error);
       dialog.close();
     };
@@ -168,9 +180,14 @@
 
   // Mails with one name for all its tries, so that it leaves only once.
   function mailer(path) {
-    const send = crypto.randomUUID();
+    let send = crypto.randomUUID();
+    let again = {};
     return async (body) => {
-      const answer = await post(path, { ...body, send });
+      const answer = await post(path, { ...body, ...again, send });
+      if (answer.unsure) {
+        send = crypto.randomUUID();
+        if (path === "answer") again = { again: true };
+      }
       if (answer.lost) answer.error = t("No answer came, so the mail may have left. Once you are back online, press Send again: it won't leave twice.", "Pas de réponse, le mail est peut-être parti. Une fois la connexion revenue, appuie encore sur Envoyer : il ne partira pas deux fois.");
       return answer;
     };

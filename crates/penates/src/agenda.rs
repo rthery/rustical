@@ -36,6 +36,8 @@ pub enum Why {
     /// Dates changed or removed one by one would be lost.
     Dates,
     NoDate,
+    /// The new day is missing from some months that had a date.
+    Fewer,
     Often,
     Time,
     Order,
@@ -123,6 +125,10 @@ impl Why {
                 "It would never take place with this repeat.",
                 "Il n'aurait jamais lieu avec cette répétition.",
             ),
+            Self::Fewer => (
+                "Not every month has this day, so some dates would be lost. Choose a day up to the 28th, or change this date only.",
+                "Ce jour n'existe pas tous les mois, donc des dates seraient perdues. Choisis un jour jusqu'au 28, ou modifie seulement cette date.",
+            ),
             Self::Often => (
                 "An event repeats every hour at most.",
                 "Un événement se répète au plus toutes les heures.",
@@ -153,8 +159,8 @@ impl Why {
                 "Le mail n'est pas parti. Réessaie plus tard.",
             ),
             Self::MailUnsure => (
-                "The mail may have left or not. Look in your sent mail before you try again.",
-                "Le mail est peut-être parti. Regarde dans tes mails envoyés avant de réessayer.",
+                "The mail may have left or not. Look in your sent mail first: if you send it again, some may get it twice.",
+                "Le mail est peut-être parti. Regarde d'abord dans tes mails envoyés : si tu le renvoies, certains le recevront peut-être deux fois.",
             ),
             Self::NotKept => (
                 "Your answer was sent, but the event could not be saved. Don't answer again.",
@@ -616,7 +622,8 @@ pub trait Agenda: Send + Sync {
     async fn invitations(&self, user: &User) -> Result<Invitations>;
     /// How many invitations wait, without what is on at the same time.
     async fn waiting(&self, user: &User) -> Result<usize>;
-    /// Mails the answer and puts the event in `cal`. `send` is as in [`Mail::send`].
+    /// Mails the answer and puts the event in `cal`. `send` is as in [`Mail::send`]. `again`
+    /// also takes an invitation that was answered already.
     async fn answer(
         &self,
         user: &User,
@@ -624,6 +631,7 @@ pub trait Agenda: Send + Sync {
         cal: &str,
         answer: Answer,
         send: &str,
+        again: bool,
     ) -> Result<()>;
     /// Names and addresses of contacts that match.
     async fn people(&self, user: &User, query: &str) -> Result<Vec<(String, String)>>;

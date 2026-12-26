@@ -1427,6 +1427,21 @@ fn shift_days(rule: &mut Rule, days: i64) -> Result<()> {
     Ok(())
 }
 
+/// How many dates of a rule by months are looked at.
+const MONTHS_AHEAD: i64 = 100;
+
+/// The months from one date of a rule by months or years to the next.
+fn month_step(rule: &Rule) -> i64 {
+    let every: i64 = rule.get("INTERVAL").map_or(Ok(1), str::parse).unwrap_or(1);
+    // No date is that far.
+    let every = every.clamp(1, 12 * 10_000);
+    if rule.get("FREQ") == Some("YEARLY") {
+        every * 12
+    } else {
+        every
+    }
+}
+
 /// How the dates of a rule by months or years follow when one of them moves to another day.
 struct MonthShift {
     months: i64,
@@ -1458,23 +1473,39 @@ impl MonthShift {
             rule.set("BYMONTH", to.month().to_string());
         }
         let mut nth = None;
+        let mut old_nth = None;
+        let number = |name: &str| name[..name.len() - 2].parse::<i8>().map_err(|_| Why::Rule);
         if let Some(names) = rule.get("BYDAY") {
             let last = names.starts_with('-');
             if names != nth_weekday(from, last) {
                 return Err(Why::Rule);
             }
-            // Not every month has a fifth one before the end.
-            let last = last && days_in_month(to) - to.day() < 28;
+            old_nth = Some((number(names)?, from.weekday()));
+            // Not every month has a fifth one, from either end.
+            let last = (last && days_in_month(to) - to.day() < 28) || to.day() > 28;
             let name = nth_weekday(to, last);
-            let n = name[..name.len() - 2].parse().map_err(|_| Why::Rule)?;
-            nth = Some((n, to.weekday()));
+            nth = Some((number(&name)?, to.weekday()));
             rule.set("BYDAY", name);
         }
-        Ok(Self {
+        let shift = Self {
             months: month_of(to) - month_of(from),
             nth,
             day: to.day(),
-        })
+        };
+        let old = Self {
+            months: 0,
+            nth: old_nth,
+            day: from.day(),
+        };
+        let step = month_step(rule);
+        let loses = |n: i64| {
+            let month = month_of(from) + n * step;
+            old.day_in(month).is_some() && shift.day_in(month + shift.months).is_none()
+        };
+        if (0..MONTHS_AHEAD).any(loses) {
+            return Err(Why::Fewer);
+        }
+        Ok(shift)
     }
 
     /// The day of this rule in `month`, counted from year 0.
@@ -1501,14 +1532,9 @@ impl MonthShift {
 
     /// The first day of the moved rule, for one that started on `old`.
     fn first(&self, old: NaiveDate, rule: &Rule) -> Result<NaiveDate> {
-        let every: i64 = rule.get("INTERVAL").map_or(Ok(1), str::parse).unwrap_or(1);
-        let step = if rule.get("FREQ") == Some("YEARLY") {
-            every.max(1) * 12
-        } else {
-            every.max(1)
-        };
+        let step = month_step(rule);
         // Months without that day are left out: 48 for 29 February, more over 2100.
-        (0..100)
+        (0..MONTHS_AHEAD)
             .find_map(|n| self.day_in(month_of(old) + self.months + n * step))
             .ok_or(Why::NoDate)
     }
