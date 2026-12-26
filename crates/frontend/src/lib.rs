@@ -90,6 +90,12 @@ pub fn frontend_router<
     let router = Router::new()
         .route("/", get(route_root))
         .nest("/user", user_router)
+        .nest(
+            "/agenda",
+            penates::agenda::router()
+                .layer(CatchPanicLayer::new())
+                .layer(middleware::from_fn(penates::load_error)),
+        )
         .route("/login", get(route_get_login).post(route_post_login::<AP>))
         .route("/logout", post(route_post_logout))
         .route(

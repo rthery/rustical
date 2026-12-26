@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::penates::{Shell, devices};
+use crate::penates::{Shell, agenda::HOME, devices};
 use axum::{
     Extension,
     extract::Path,
@@ -8,6 +8,7 @@ use axum::{
 };
 use headers::{HeaderMapExt, UserAgent};
 use http::{HeaderMap, StatusCode};
+use rustical_penates::agenda;
 use rustical_store::auth::{AuthenticationProvider, Principal};
 
 pub async fn route_user_named<AP: AuthenticationProvider>(
@@ -36,8 +37,12 @@ pub async fn route_get_home(user: Principal) -> Redirect {
     Redirect::to(&format!("/frontend/user/{}", user.id))
 }
 
-pub async fn route_root(user: Option<Principal>) -> Redirect {
+pub async fn route_root(
+    user: Option<Principal>,
+    calendar: Option<Extension<agenda::Shared>>,
+) -> Redirect {
     match user {
+        Some(_) if calendar.is_some() => Redirect::to(HOME),
         Some(user) => route_get_home(user).await,
         None => Redirect::to("/frontend/login"),
     }

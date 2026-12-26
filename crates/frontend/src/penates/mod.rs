@@ -12,11 +12,13 @@ use maud::{Html as Markup, html};
 use penates_ui::assets::Asset;
 use penates_ui::shell::{Account, Page, Service, glyph};
 use penates_ui::{Lang, Prefs};
+use rustical_penates::agenda::Shared;
 use rustical_penates::{Links, ServiceLink};
 use rustical_store::auth::Principal;
 use std::convert::Infallible;
 use std::sync::Arc;
 
+pub mod agenda;
 pub mod books;
 pub mod calendars;
 pub mod devices;
@@ -44,7 +46,25 @@ static ICONS: Asset = Asset::new(
     include_bytes!("../../public/assets/penates/icons.svg"),
     "image/svg+xml",
 );
-static EXTRA: [&Asset; 3] = [&STYLESHEET, &SCRIPT, &ICONS];
+static AGENDA_STYLESHEET: Asset = Asset::new(
+    "agenda",
+    "css",
+    include_bytes!("../../public/assets/penates/agenda.css"),
+    "text/css; charset=utf-8",
+);
+static AGENDA_SCRIPT: Asset = Asset::new(
+    "agenda",
+    "js",
+    include_bytes!("../../public/assets/penates/agenda.js"),
+    "text/javascript; charset=utf-8",
+);
+static EXTRA: [&Asset; 5] = [
+    &STYLESHEET,
+    &SCRIPT,
+    &ICONS,
+    &AGENDA_STYLESHEET,
+    &AGENDA_SCRIPT,
+];
 
 /// The web app manifest and `/_p/{file}`: the shared Penates assets and Diarium's own.
 pub fn assets_router() -> Router {
@@ -58,6 +78,8 @@ pub struct PayloadLimit(pub usize);
 /// What every page needs from the request.
 pub struct Shell {
     prefs: Prefs,
+    /// The calendar pages are there.
+    has_agenda: bool,
     account_url: Option<String>,
     services: Arc<[ServiceLink]>,
     limit_mb: usize,
@@ -79,6 +101,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Shell {
         let prefs = Prefs::signed_in(&parts.headers, own.and_then(|s| s.lang.as_deref()));
         Ok(Self {
             prefs,
+            has_agenda: parts.extensions.get::<Shared>().is_some(),
             account_url,
             services,
             limit_mb: limit.map_or(4, |Extension(l)| l.0),
@@ -142,6 +165,15 @@ pub const fn t<'a>(l: Lang, en: &'a str, fr: &'a str) -> &'a str {
     }
 }
 
+/// What a signed-in page has around its content.
+struct Around<'a> {
+    sidebar: Markup,
+    search: Option<Markup>,
+    actions: Option<Markup>,
+    styles: &'a [&'a str],
+    scripts: &'a [&'a str],
+}
+
 impl Shell {
     pub const fn lang(&self) -> Lang {
         self.prefs.lang
@@ -156,10 +188,13 @@ impl Shell {
         &self.host
     }
 
-    /// A signed-in page. `main` sits in the centred column.
-    pub fn page(&self, user: &Principal, section: Section, title: &str, main: &Markup) -> Response {
+    fn signed_in(&self, user: &Principal, title: &str, main: &Markup, around: Around) -> Response {
         let l = self.lang();
-        let home = Section::Calendars.url(&user.id);
+        let home = if self.has_agenda {
+            agenda::HOME.to_owned()
+        } else {
+            Section::Calendars.url(&user.id)
+        };
         let service = Service {
             id: "diarium",
             name: "Diarium",
@@ -184,8 +219,45 @@ impl Shell {
                 signout_url: "/auth/logout",
             });
         }
+        page.sidebar = Some(around.sidebar);
+        page.search = around.search;
+        page.actions = around.actions;
+        page.stylesheets = around.styles;
+        page.scripts = around.scripts;
+        axum::response::Html(page.render(main).into_string()).into_response()
+    }
+
+    /// A page of the calendar, whose `main` fills the window.
+    fn calendar_page(
+        &self,
+        user: &Principal,
+        title: &str,
+        sidebar: Markup,
+        search: Markup,
+        actions: Markup,
+        main: &Markup,
+    ) -> Response {
+        let around = Around {
+            sidebar,
+            search: Some(search),
+            actions: Some(actions),
+            styles: &[STYLESHEET.url(), AGENDA_STYLESHEET.url()],
+            scripts: &[AGENDA_SCRIPT.url()],
+        };
+        self.signed_in(user, title, main, around)
+    }
+
+    /// A signed-in page. `main` sits in the centred column.
+    pub fn page(&self, user: &Principal, section: Section, title: &str, main: &Markup) -> Response {
+        let l = self.lang();
         let links = |class: &str| {
             html! {
+                @if self.has_agenda {
+                    a class=(class) href=(agenda::HOME) {
+                        span class="tabbar__icon" { (icon("calendar-days")) }
+                        span class="nav-item__label" { (t(l, "Calendar", "Agenda")) }
+                    }
+                }
                 @for s in Section::ALL {
                     a class=(class) href=(s.url(&user.id)) aria-current=[(s == section).then_some("page")] {
                         span class="tabbar__icon" { (icon(s.icon())) }
@@ -194,11 +266,6 @@ impl Shell {
                 }
             }
         };
-        page.sidebar = Some(links("nav-item"));
-        let styles = [STYLESHEET.url()];
-        let scripts = [SCRIPT.url()];
-        page.stylesheets = &styles;
-        page.scripts = &scripts;
         let data = serde_json::json!({
             "id": user.id,
             "memberships": user.memberships_without_self(),
@@ -220,7 +287,14 @@ impl Shell {
             div id="diarium-data" hidden data-user=(data) data-icons=(ICONS.url()) data-limit=(self.limit_mb) {}
             script type="module" src="/frontend/assets/js/bundle.mjs" {}
         };
-        axum::response::Html(page.render(&body).into_string()).into_response()
+        let around = Around {
+            sidebar: links("nav-item"),
+            search: None,
+            actions: None,
+            styles: &[STYLESHEET.url()],
+            scripts: &[SCRIPT.url()],
+        };
+        self.signed_in(user, title, &body, around)
     }
 
     /// A centred page without navigation (Nextcloud login, errors).
@@ -282,44 +356,6 @@ pub async fn load_error(
     let mut page = shell.page(&user, Section::Calendars, t(l, "Error", "Erreur"), &main);
     *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
     page
-}
-
-/// Apple's calendar colors, offered by the color picker (same list in `lib/penates.ts`).
-const COLORS: [(&str, &str, [u8; 3]); 11] = [
-    ("Red", "Rouge", [0xff, 0x3b, 0x30]),
-    ("Orange", "Orange", [0xff, 0x95, 0x00]),
-    ("Yellow", "Jaune", [0xff, 0xcc, 0x00]),
-    ("Green", "Vert", [0x34, 0xc7, 0x59]),
-    ("Teal", "Turquoise", [0x30, 0xb0, 0xc7]),
-    ("Blue", "Bleu", [0x00, 0x7a, 0xff]),
-    ("Indigo", "Indigo", [0x58, 0x56, 0xd6]),
-    ("Purple", "Violet", [0xaf, 0x52, 0xde]),
-    ("Pink", "Rose", [0xff, 0x2d, 0x55]),
-    ("Brown", "Marron", [0xa2, 0x84, 0x5e]),
-    ("Gray", "Gris", [0x8e, 0x8e, 0x93]),
-];
-
-/// Name of the offered color closest to `#rrggbb` or `#rrggbbaa`.
-pub fn color_name(l: Lang, color: Option<&str>) -> &'static str {
-    let parse = |c: &str| {
-        let hex = c.strip_prefix('#')?.get(..6)?;
-        let v = u32::from_str_radix(hex, 16).ok()?;
-        let [_, rgb @ ..] = v.to_be_bytes();
-        Some(rgb)
-    };
-    let Some(rgb) = color.and_then(parse) else {
-        return t(l, "None", "Aucune");
-    };
-    let distance = |other: &[u8; 3]| {
-        rgb.iter()
-            .zip(other)
-            .map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2))
-            .sum::<u32>()
-    };
-    COLORS
-        .iter()
-        .min_by_key(|(_, _, c)| distance(c))
-        .map_or("", |(en, fr, _)| t(l, en, fr))
 }
 
 pub fn thousands(l: Lang, n: usize) -> String {
@@ -498,15 +534,6 @@ pub fn is_birthday(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn colors_map_to_the_nearest_name() {
-        assert_eq!(color_name(Lang::En, Some("#007AFF")), "Blue");
-        assert_eq!(color_name(Lang::En, Some("#0E7AF0FF")), "Blue");
-        assert_eq!(color_name(Lang::Fr, Some("#fe3a2f")), "Rouge");
-        assert_eq!(color_name(Lang::En, Some("tomato")), "None");
-        assert_eq!(color_name(Lang::Fr, None), "Aucune");
-    }
 
     #[test]
     fn numbers() {

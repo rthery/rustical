@@ -5,8 +5,9 @@ use maud::{Html as Markup, html};
 use penates_ui::Lang;
 use rustical_store::{Calendar, CollectionMetadata, auth::Principal};
 
+use super::agenda::look_url;
 use super::{
-    Section, Shell, color_name, copy_field, dialog_button, empty, facts, icon, is_birthday, note,
+    Section, Shell, copy_field, dialog_button, empty, facts, icon, is_birthday, note,
     owned_sections, page_head, plural, row, size, t, technical, thousands, trash_button,
 };
 
@@ -79,7 +80,6 @@ fn edit_dialog(id: &str, cal: &Calendar) -> Markup {
             timezone_id=(cal.timezone_id.as_deref().unwrap_or_default())
             displayname=(name(cal))
             description=(cal.meta.description.as_deref().unwrap_or_default())
-            color=(cal.meta.color.as_deref().unwrap_or_default())
             components=(serde_json::to_string(&components).unwrap_or_default())
             plain[cal.subscription_url.is_none() && !is_birthday(&cal.id)] {}
     }
@@ -161,7 +161,7 @@ pub fn list(
         } @else {
             (owned_sections(l, &user.memberships_without_self().join(", "), &mine, &shared))
             (note("info", &html! {
-                (t(l, "Add events in your phone's or computer's calendar app.", "Ajoute des événements dans l'application d'agenda du téléphone ou de l'ordinateur.")) " "
+                @if shell.has_agenda { (t(l, "Your phone and your computer can show them too.", "Ton téléphone et ton ordinateur peuvent aussi les afficher.")) } @else { (t(l, "Add events in your phone's or computer's calendar app.", "Ajoute des événements dans l'application d'agenda du téléphone ou de l'ordinateur.")) } " "
                 a class="link" href={ "/frontend/user/" (user.id) } { (t(l, "Connect a device", "Connecter un appareil")) }
             }))
         }
@@ -181,6 +181,9 @@ pub fn one(shell: &Shell, user: &Principal, meta: &CollectionMetadata, cal: &Cal
     let actions = html! {
         @if !trashed {
             (dialog_button("btn btn--secondary", "edit", "pencil", t(l, "Edit", "Modifier")))
+            @if shell.has_agenda && cal.components.contains(&rustical_ical::CalendarObjectType::Event) {
+                a class="btn btn--secondary" href=(look_url(&format!("{}/{}", cal.principal, cal.id))) { (icon("calendar-days")) (t(l, "Icon and style", "Icône et style")) }
+            }
             @if cal.subscription_url.is_none() {
                 a class="btn btn--secondary" href=(dav(cal)) download={ (name) ".ics" } { (icon("download")) (t(l, "Export", "Exporter")) }
             }
@@ -234,11 +237,6 @@ pub fn one(shell: &Shell, user: &Principal, meta: &CollectionMetadata, cal: &Cal
             ),
         ));
     }
-    items.push((
-        t(l, "Color in calendar apps", "Couleur dans les applications"),
-        color_name(l, cal.meta.color.as_deref()).to_owned(),
-        None,
-    ));
     if !read_only {
         items.push((
             t(l, "Can hold", "Peut contenir"),
